@@ -1,7 +1,8 @@
 import { Response } from 'express';
 import { db, normalizePhone, AVAILABLE_PERMISSIONS } from '../config/database';
 import { AuthenticatedRequest, AuthUser, canViewAllLeads, hasPermission } from '../middleware/auth';
-import { syncRecordToMongo, deleteRecordFromMongo } from '../config/mongodb';
+import { syncRecordToMongo, deleteRecordFromMongo, deleteRecordsFromMongoWhere } from '../config/mongodb';
+import { recordCentralActivity, touchUserPresence } from '../services/realtimeService';
 import bcrypt from 'bcryptjs';
 
 const VALID_PERMISSION_IDS = new Set(AVAILABLE_PERMISSIONS.map((p) => p.id));
@@ -25,31 +26,50 @@ function denyLeadAccess(res: Response) {
   return res.status(403).json({ error: 'Unauthorized to access this lead' });
 }
 
-function assertLeadAccess(user: AuthUser | undefined, lead: { assigned_agent_id?: string | null }, res: Response): boolean {
+function assertLeadAccess(
+  user: AuthUser | undefined,
+  lead: { assigned_agent_id?: string | null; created_by?: string | null },
+  res: Response
+): boolean {
   if (canViewAllLeads(user)) return true;
-  if (lead.assigned_agent_id && lead.assigned_agent_id === user?.id) return true;
+  if (
+    (lead.assigned_agent_id && lead.assigned_agent_id === user?.id) ||
+    (!lead.assigned_agent_id && lead.created_by && lead.created_by === user?.id)
+  ) {
+    return true;
+  }
   denyLeadAccess(res);
   return false;
 }
 
 function assertCustomerAccess(
   user: AuthUser | undefined,
-  customer: { assigned_agent_id?: string | null },
+  customer: { assigned_agent_id?: string | null; created_by?: string | null },
   res: Response
 ): boolean {
   if (canViewAllLeads(user)) return true;
-  if (customer.assigned_agent_id && customer.assigned_agent_id === user?.id) return true;
+  if (
+    (customer.assigned_agent_id && customer.assigned_agent_id === user?.id) ||
+    (!customer.assigned_agent_id && customer.created_by && customer.created_by === user?.id)
+  ) {
+    return true;
+  }
   res.status(403).json({ error: 'Unauthorized to access this customer' });
   return false;
 }
 
 function assertOrderAccess(
   user: AuthUser | undefined,
-  order: { assigned_staff_id?: string | null; customer_id?: string },
+  order: { assigned_staff_id?: string | null; created_by?: string | null; customer_id?: string },
   res: Response
 ): boolean {
   if (canViewAllLeads(user)) return true;
-  if (order.assigned_staff_id && order.assigned_staff_id === user?.id) return true;
+  if (
+    (order.assigned_staff_id && order.assigned_staff_id === user?.id) ||
+    (order.created_by && order.created_by === user?.id)
+  ) {
+    return true;
+  }
   if (order.customer_id) {
     const cust = db
       .prepare('SELECT assigned_agent_id FROM customers WHERE id = ?')
@@ -95,6 +115,7 @@ function setLeadTags(leadId: string, tagIds: string[] | undefined | null) {
   if (tagIds === undefined) return;
   const uniqueIds = Array.from(new Set((tagIds || []).filter(Boolean)));
   db.prepare('DELETE FROM lead_tags WHERE lead_id = ?').run(leadId);
+  deleteRecordsFromMongoWhere('lead_tags', { lead_id: leadId });
   const insert = db.prepare('INSERT OR IGNORE INTO lead_tags (id, lead_id, tag_id) VALUES (?, ?, ?)');
   for (const tagId of uniqueIds) {
     const exists = db.prepare('SELECT id FROM tags WHERE id = ? AND is_active = 1').get(tagId);
@@ -152,11 +173,14 @@ function setFollowUpTags(followUpId: string, tagIds: string[] | undefined | null
   const uniqueIds = Array.from(new Set((tagIds || []).filter(Boolean)));
 
   db.prepare('DELETE FROM follow_up_tags WHERE follow_up_id = ?').run(followUpId);
+  deleteRecordsFromMongoWhere('follow_up_tags', { follow_up_id: followUpId });
   const insertFupTag = db.prepare('INSERT OR IGNORE INTO follow_up_tags (id, follow_up_id, tag_id) VALUES (?, ?, ?)');
   for (const tagId of uniqueIds) {
     const exists = db.prepare('SELECT id FROM tags WHERE id = ? AND is_active = 1').get(tagId);
     if (!exists) continue;
-    insertFupTag.run(`ft-${followUpId}-${tagId}`, followUpId, tagId);
+    const ftId = `ft-${followUpId}-${tagId}`;
+    insertFupTag.run(ftId, followUpId, tagId);
+    syncRecordToMongo('follow_up_tags', { id: ftId, follow_up_id: followUpId, tag_id: tagId });
   }
 
   // Also keep linked lead's tags in sync so all views (Leads, Kanban, Pipeline) stay unified
@@ -177,27 +201,51 @@ function generateCode(prefix: string, table: string, column: string): string {
   return code;
 }
 
-function logAudit(userId: string | undefined, userName: string | undefined, action: string, entityType: string, entityId: string | string[], details: string) {
+function logAudit(
+  userId: string | undefined,
+  userName: string | undefined,
+  action: string,
+  entityType: string,
+  entityId: string | string[],
+  details: string,
+  options?: {
+    activityType?: string;
+    previousData?: any;
+    updatedData?: any;
+    metadata?: any;
+    userRole?: string;
+  }
+) {
   try {
-    const id = `aud-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
-    const auditRecord = {
-      id,
-      user_id: userId || 'system',
-      user_name: userName || 'System',
+    const inferredType =
+      options?.activityType ||
+      (action === 'CREATE_LEAD' || action === 'IMPORT_LEADS' || action === 'CAPTURE_LEAD'
+        ? 'lead_created'
+        : action === 'STAGE_CHANGE'
+          ? 'stage_changed'
+          : action === 'CONVERT_LEAD'
+            ? 'lead_converted'
+            : action === 'DELETE_LEAD'
+              ? 'lead_deleted'
+              : action === 'CREATE_ORDER'
+                ? 'order_created'
+                : action === 'UPDATE_ORDER_LOCATION'
+                  ? 'order_updated'
+                  : action.toLowerCase());
+
+    recordCentralActivity({
+      userId,
+      userName,
+      userRole: options?.userRole,
       action,
-      entity_type: entityType,
-      entity_id: String(entityId),
-      details,
-      created_at: new Date().toISOString()
-    };
-
-    db.prepare(`
-      INSERT INTO audit_logs (id, user_id, user_name, action, entity_type, entity_id, details)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(id, auditRecord.user_id, auditRecord.user_name, action, entityType, String(entityId), details);
-
-    // Sync audit log to MongoDB Atlas
-    syncRecordToMongo('audit_logs', auditRecord);
+      activityType: inferredType,
+      entityType,
+      entityId,
+      description: details,
+      previousData: options?.previousData,
+      updatedData: options?.updatedData,
+      metadata: options?.metadata
+    });
 
     // Automatically sync updated or created entity to MongoDB Atlas
     const tableMap: Record<string, string> = {
@@ -235,7 +283,7 @@ export const login = (req: AuthenticatedRequest, res: Response) => {
     return res.status(400).json({ error: 'Email and password are required' });
   }
 
-  const user = db.prepare('SELECT * FROM users WHERE email = ?').get(email) as any;
+  const user = db.prepare('SELECT * FROM users WHERE LOWER(TRIM(email)) = LOWER(TRIM(?))').get(email) as any;
   if (!user) {
     return res.status(401).json({ error: 'Invalid email or password' });
   }
@@ -260,12 +308,19 @@ export const login = (req: AuthenticatedRequest, res: Response) => {
   const perms = db.prepare('SELECT permission FROM role_permissions WHERE role_slug = ?').all(user.role) as { permission: string }[];
   const { password: _, ...userWithoutPassword } = user;
   userWithoutPassword.permissions = perms.map((p) => p.permission);
+
+  touchUserPresence({ id: user.id, name: user.name, role: user.role }, 'Logged into CRMX', 'login', true);
+  logAudit(user.id, user.name, 'USER_LOGIN', 'user', user.id, `${user.name} logged into CRMX`, {
+    activityType: 'login',
+    userRole: user.role
+  });
+
   return res.json({ token, user: userWithoutPassword });
 };
 
 export const getMe = (req: AuthenticatedRequest, res: Response) => {
   if (!req.user) return res.status(401).json({ error: 'Unauthenticated' });
-  const user = db.prepare('SELECT id, name, email, role, phone, avatar, status FROM users WHERE id = ?').get(req.user.id) as any;
+  const user = db.prepare('SELECT id, name, email, role, phone, avatar, status, department, designation FROM users WHERE id = ?').get(req.user.id) as any;
   if (!user) return res.status(404).json({ error: 'User not found' });
   const perms = db.prepare('SELECT permission FROM role_permissions WHERE role_slug = ?').all(user.role) as { permission: string }[];
   user.permissions = perms.map(p => p.permission);
@@ -323,7 +378,7 @@ export const createUser = (req: AuthenticatedRequest, res: Response) => {
 };
 
 export const updateUserRole = (req: AuthenticatedRequest, res: Response) => {
-  const { id } = req.params;
+  const id = paramId(req.params.id);
   const { role } = req.body;
 
   if (!role) {
@@ -377,7 +432,7 @@ export const getRoles = (req: AuthenticatedRequest, res: Response) => {
   const roles = db.prepare('SELECT * FROM roles ORDER BY is_system DESC, name ASC').all() as any[];
   const perms = db.prepare('SELECT role_slug, permission FROM role_permissions').all() as any[];
   const userCounts = db.prepare('SELECT role, COUNT(*) as count FROM users GROUP BY role').all() as any[];
-  
+
   const countMap: Record<string, number> = {};
   for (const uc of userCounts) {
     countMap[uc.role] = uc.count;
@@ -433,7 +488,9 @@ export const createRole = (req: AuthenticatedRequest, res: Response) => {
       VALUES (?, ?, ?)
     `);
     for (const p of cleanPerms) {
-      insertPerm.run(`rp-${finalSlug}-${p}`, finalSlug, p);
+      const rpId = `rp-${finalSlug}-${p}`;
+      insertPerm.run(rpId, finalSlug, p);
+      syncRecordToMongo('role_permissions', { id: rpId, role_slug: finalSlug, permission: p });
     }
   }
 
@@ -459,6 +516,7 @@ export const updateRolePermissions = (req: AuthenticatedRequest, res: Response) 
   }
 
   const cleanPerms = sanitizePermissions(permissions);
+  const syncedPerms: Array<{ id: string; role_slug: string; permission: string }> = [];
 
   const transaction = db.transaction(() => {
     db.prepare('DELETE FROM role_permissions WHERE role_slug = ?').run(role.slug);
@@ -467,11 +525,17 @@ export const updateRolePermissions = (req: AuthenticatedRequest, res: Response) 
       VALUES (?, ?, ?)
     `);
     for (const p of cleanPerms) {
-      insertPerm.run(`rp-${role.slug}-${p}-${Date.now()}`, role.slug, p);
+      const rpId = `rp-${role.slug}-${p}-${Date.now()}`;
+      insertPerm.run(rpId, role.slug, p);
+      syncedPerms.push({ id: rpId, role_slug: role.slug, permission: p });
     }
   });
 
   transaction();
+  deleteRecordsFromMongoWhere('role_permissions', { role_slug: role.slug });
+  for (const row of syncedPerms) {
+    syncRecordToMongo('role_permissions', row);
+  }
   logAudit(req.user?.id, req.user?.name, 'UPDATE_ROLE_PERMISSIONS', 'role', role.id, `Updated permissions for role ${role.name}`);
 
   return res.json({ message: 'Role permissions updated successfully', permissions: cleanPerms });
@@ -519,6 +583,7 @@ export const deleteRole = (req: AuthenticatedRequest, res: Response) => {
     db.prepare('DELETE FROM roles WHERE id = ?').run(role.id);
   })();
 
+  deleteRecordsFromMongoWhere('role_permissions', { role_slug: role.slug });
   deleteRecordFromMongo('roles', role.id);
   logAudit(req.user?.id, req.user?.name, 'DELETE_ROLE', 'role', role.id, `Deleted role ${role.name}`);
   return res.json({ message: 'Role deleted successfully' });
@@ -536,6 +601,8 @@ export const createSource = (req: AuthenticatedRequest, res: Response) => {
   const id = `src-${Date.now()}`;
   try {
     db.prepare('INSERT INTO lead_sources (id, name, icon) VALUES (?, ?, ?)').run(id, name, icon || 'Tag');
+    const createdSource = db.prepare('SELECT * FROM lead_sources WHERE id = ?').get(id);
+    if (createdSource) syncRecordToMongo('lead_sources', createdSource);
     return res.status(201).json({ message: 'Source created', id });
   } catch (err: any) {
     return res.status(400).json({ error: 'Source already exists' });
@@ -615,12 +682,32 @@ export const deleteTag = (req: AuthenticatedRequest, res: Response) => {
   // Soft-delete so historical assignments remain resolvable if needed
   db.prepare('UPDATE tags SET is_active = 0 WHERE id = ?').run(id);
   db.prepare('DELETE FROM lead_tags WHERE tag_id = ?').run(id);
+  db.prepare('DELETE FROM follow_up_tags WHERE tag_id = ?').run(id);
+  deleteRecordsFromMongoWhere('lead_tags', { tag_id: id });
+  deleteRecordsFromMongoWhere('follow_up_tags', { tag_id: id });
   deleteRecordFromMongo('tags', id);
   logAudit(req.user?.id, req.user?.name, 'DELETE_TAG', 'tag', id, `Deactivated tag ${tag.name}`);
   return res.json({ message: 'Tag deleted successfully' });
 };
 
 export const getFunnelStages = (req: AuthenticatedRequest, res: Response) => {
+  const scoped = !canViewAllLeads(req.user);
+  const uid = req.user?.id || '';
+  if (scoped) {
+    const stages = db.prepare(`
+      SELECT fs.*, 
+        COUNT(l.id) as lead_count,
+        COALESCE(SUM(l.estimated_deal_value), 0) as total_deal_value
+      FROM funnel_stages fs
+      LEFT JOIN leads l ON l.stage_id = fs.id AND l.is_converted = 0
+        AND (l.assigned_agent_id = ? OR (l.assigned_agent_id IS NULL AND l.created_by = ?))
+      WHERE fs.is_active = 1
+      GROUP BY fs.id
+      ORDER BY fs.order_index ASC
+    `).all(uid, uid);
+    return res.json(stages);
+  }
+
   const stages = db.prepare(`
     SELECT fs.*, 
       COUNT(l.id) as lead_count,
@@ -686,8 +773,10 @@ export const deleteFunnelStage = (req: AuthenticatedRequest, res: Response) => {
 
   // Check how many leads currently belong to this stage
   const leadsInStage = db.prepare('SELECT COUNT(*) as count FROM leads WHERE stage_id = ?').get(id) as { count: number };
+  let movedLeadIds: string[] = [];
 
   if (leadsInStage.count > 0) {
+    movedLeadIds = (db.prepare('SELECT id FROM leads WHERE stage_id = ?').all(id) as Array<{ id: string }>).map((r) => r.id);
     if (!fallback_stage_id) {
       // Find default fallback stage (any other stage)
       const altStage = db.prepare('SELECT id, name FROM funnel_stages WHERE id != ? AND is_active = 1 LIMIT 1').get(id) as { id: string; name: string } | undefined;
@@ -698,6 +787,10 @@ export const deleteFunnelStage = (req: AuthenticatedRequest, res: Response) => {
       db.prepare('UPDATE leads SET stage_id = ? WHERE stage_id = ?').run(altStage.id, id);
     } else {
       db.prepare('UPDATE leads SET stage_id = ? WHERE stage_id = ?').run(fallback_stage_id, id);
+    }
+    for (const lid of movedLeadIds) {
+      const movedLead = db.prepare('SELECT * FROM leads WHERE id = ?').get(lid);
+      if (movedLead) syncRecordToMongo('leads', movedLead);
     }
   }
 
@@ -714,30 +807,42 @@ export const reorderFunnelStages = (req: AuthenticatedRequest, res: Response) =>
   }
 
   const updateStmt = db.prepare('UPDATE funnel_stages SET order_index = ? WHERE id = ?');
+  const updatedStageIds: string[] = [];
   const tx = db.transaction((items) => {
     items.forEach((item: any, index: number) => {
       const stageId = typeof item === 'string' ? item : item.id;
       const orderIdx = typeof item === 'object' && item.order_index !== undefined ? item.order_index : index + 1;
       updateStmt.run(orderIdx, stageId);
+      updatedStageIds.push(stageId);
     });
   });
 
   tx(stages);
+  for (const stageId of updatedStageIds) {
+    const updatedStage = db.prepare('SELECT * FROM funnel_stages WHERE id = ?').get(stageId);
+    if (updatedStage) syncRecordToMongo('funnel_stages', updatedStage);
+  }
   logAudit(req.user?.id, req.user?.name, 'REORDER_STAGES', 'funnel_stages', 'all', 'Reordered pipeline stages sequence');
   return res.json({ message: 'Stages reordered successfully' });
 };
 
 // ================= LEADS CONTROLLERS =================
 export const getLeads = (req: AuthenticatedRequest, res: Response) => {
-  const { stage_id, source, agent_id, priority, likelihood, status, search, tag_id, from_date, to_date, page = 1, limit = 50 } = req.query;
+  const { stage_id, source, agent_id, created_by, priority, likelihood, status, search, tag_id, range, from_date, to_date, page = 1, limit = 50 } = req.query;
 
   let query = `
     SELECT l.*, 
       u.name as assigned_agent_name, 
+      CASE
+        WHEN l.created_by = 'web_form' THEN 'Public Web Form'
+        ELSE COALESCE(cu.name, l.created_by, 'System')
+      END as created_by_name,
+      cu.role as created_by_role,
       fs.name as stage_name, 
       fs.color as stage_color
     FROM leads l
     LEFT JOIN users u ON l.assigned_agent_id = u.id
+    LEFT JOIN users cu ON l.created_by = cu.id
     LEFT JOIN funnel_stages fs ON l.stage_id = fs.id
     WHERE 1=1
   `;
@@ -748,13 +853,19 @@ export const getLeads = (req: AuthenticatedRequest, res: Response) => {
     params.push(tag_id);
   }
 
-  // Scope users without view_all_leads to their assigned leads
+  // Scope non-admin users strictly to their own assigned or unassigned self-created leads
   if (!canViewAllLeads(req.user)) {
-    query += ` AND l.assigned_agent_id = ?`;
-    params.push(req.user!.id);
-  } else if (agent_id) {
-    query += ` AND l.assigned_agent_id = ?`;
-    params.push(agent_id);
+    query += ` AND (l.assigned_agent_id = ? OR (l.assigned_agent_id IS NULL AND l.created_by = ?))`;
+    params.push(req.user!.id, req.user!.id);
+  } else {
+    if (agent_id) {
+      query += ` AND l.assigned_agent_id = ?`;
+      params.push(agent_id);
+    }
+    if (created_by) {
+      query += ` AND l.created_by = ?`;
+      params.push(created_by);
+    }
   }
 
   if (stage_id) {
@@ -779,6 +890,24 @@ export const getLeads = (req: AuthenticatedRequest, res: Response) => {
     query += ` AND fs.name = 'Lost'`;
   } else if (status === 'active') {
     query += ` AND l.is_converted = 0 AND fs.name != 'Lost'`;
+  } else if (status === 'new') {
+    query += ` AND (l.stage_id = 'stg-1' OR fs.name = 'New Lead')`;
+  } else if (status === 'hot') {
+    query += ` AND EXISTS (SELECT 1 FROM lead_tags lt JOIN tags t ON t.id = lt.tag_id WHERE lt.lead_id = l.id AND LOWER(t.name) LIKE '%hot%' AND t.is_active = 1)`;
+  } else if (status === 'invoice_sent') {
+    query += ` AND (l.stage_id = 'stg-7' OR EXISTS (SELECT 1 FROM lead_tags lt JOIN tags t ON t.id = lt.tag_id WHERE lt.lead_id = l.id AND LOWER(t.name) LIKE '%invoice%' AND t.is_active = 1) OR EXISTS (SELECT 1 FROM orders o LEFT JOIN customers c ON c.id = o.customer_id WHERE COALESCE(o.invoice_sent, 0) = 1 AND (c.linked_lead_id = l.id OR l.converted_customer_id = o.customer_id)))`;
+  }
+
+  if (range === 'today') {
+    query += ` AND date(l.created_at) = date('now')`;
+  } else if (range === '7d') {
+    query += ` AND date(l.created_at) >= date('now', '-7 days')`;
+  } else if (range === '30d') {
+    query += ` AND date(l.created_at) >= date('now', '-30 days')`;
+  } else if (range === 'this_month') {
+    query += ` AND strftime('%Y-%m', l.created_at) = strftime('%Y-%m', 'now')`;
+  } else if (range === 'last_month') {
+    query += ` AND strftime('%Y-%m', l.created_at) = strftime('%Y-%m', 'now', '-1 month')`;
   }
 
   if (from_date) {
@@ -824,10 +953,16 @@ export const getLeadById = (req: AuthenticatedRequest, res: Response) => {
   const lead = db.prepare(`
     SELECT l.*, 
       u.name as assigned_agent_name, 
+      CASE
+        WHEN l.created_by = 'web_form' THEN 'Public Web Form'
+        ELSE COALESCE(cu.name, l.created_by, 'System')
+      END as created_by_name,
+      cu.role as created_by_role,
       fs.name as stage_name, 
       fs.color as stage_color
     FROM leads l
     LEFT JOIN users u ON l.assigned_agent_id = u.id
+    LEFT JOIN users cu ON l.created_by = cu.id
     LEFT JOIN funnel_stages fs ON l.stage_id = fs.id
     WHERE l.id = ?
   `).get(id) as any;
@@ -930,18 +1065,22 @@ export const createLead = (req: AuthenticatedRequest, res: Response) => {
   );
 
   // Log creation activity
+  const actId = `act-${Date.now()}`;
   db.prepare(`
     INSERT INTO lead_activities (id, lead_id, activity_type, title, notes, user_id, user_name)
     VALUES (?, ?, 'system', 'Lead Created', ?, ?, ?)
-  `).run(`act-${Date.now()}`, id, `Created lead from source: ${lead_source}`, req.user?.id, req.user?.name);
+  `).run(actId, id, `Created lead from source: ${lead_source}`, req.user?.id, req.user?.name);
+  const createdActivity = db.prepare('SELECT * FROM lead_activities WHERE id = ?').get(actId);
+  if (createdActivity) syncRecordToMongo('lead_activities', createdActivity);
 
   // If next follow-up specified, create follow-up record
   if (next_followup_at) {
+    const fupId = `fup-${Date.now()}`;
     db.prepare(`
       INSERT INTO follow_ups (id, lead_id, assigned_user_id, scheduled_at, purpose, notes, created_by)
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `).run(
-      `fup-${Date.now()}`,
+      fupId,
       id,
       agentId || req.user?.id,
       next_followup_at,
@@ -949,6 +1088,8 @@ export const createLead = (req: AuthenticatedRequest, res: Response) => {
       notes || 'Scheduled upon lead creation',
       req.user?.id
     );
+    const createdFup = db.prepare('SELECT * FROM follow_ups WHERE id = ?').get(fupId);
+    if (createdFup) syncRecordToMongo('follow_ups', createdFup);
   }
 
   setLeadTags(id, Array.isArray(tag_ids) ? tag_ids : []);
@@ -997,18 +1138,24 @@ export const updateLead = (req: AuthenticatedRequest, res: Response) => {
   // Track changes for timeline
   if (nextAgentId && nextAgentId !== lead.assigned_agent_id) {
     const newAgent = db.prepare('SELECT name FROM users WHERE id = ?').get(nextAgentId) as any;
+    const actAssignId = `act-${Date.now()}-1`;
     db.prepare(`
       INSERT INTO lead_activities (id, lead_id, activity_type, title, notes, user_id, user_name)
       VALUES (?, ?, 'agent_assignment', 'Agent Reassigned', ?, ?, ?)
-    `).run(`act-${Date.now()}-1`, id, `Assigned to ${newAgent?.name || 'Agent'}`, req.user?.id, req.user?.name);
+    `).run(actAssignId, id, `Assigned to ${newAgent?.name || 'Agent'}`, req.user?.id, req.user?.name);
+    const actRow = db.prepare('SELECT * FROM lead_activities WHERE id = ?').get(actAssignId);
+    if (actRow) syncRecordToMongo('lead_activities', actRow);
   }
 
   if (stage_id && stage_id !== lead.stage_id) {
     const newStage = db.prepare('SELECT name FROM funnel_stages WHERE id = ?').get(stage_id) as any;
+    const actStageId = `act-${Date.now()}-2`;
     db.prepare(`
       INSERT INTO lead_activities (id, lead_id, activity_type, title, notes, outcome, user_id, user_name)
       VALUES (?, ?, 'stage_change', 'Funnel Stage Updated', ?, ?, ?, ?)
-    `).run(`act-${Date.now()}-2`, id, `Moved to stage: ${newStage?.name || stage_id}`, newStage?.name, req.user?.id, req.user?.name);
+    `).run(actStageId, id, `Moved to stage: ${newStage?.name || stage_id}`, newStage?.name, req.user?.id, req.user?.name);
+    const actRow = db.prepare('SELECT * FROM lead_activities WHERE id = ?').get(actStageId);
+    if (actRow) syncRecordToMongo('lead_activities', actRow);
   }
 
   db.prepare(`
@@ -1057,8 +1204,33 @@ export const updateLead = (req: AuthenticatedRequest, res: Response) => {
     setLeadTags(id, Array.isArray(tag_ids) ? tag_ids : []);
   }
 
-  const updatedLeadRecord = db.prepare('SELECT * FROM leads WHERE id = ?').get(id);
+  const updatedLeadRecord = db.prepare('SELECT * FROM leads WHERE id = ?').get(id) as any;
   if (updatedLeadRecord) syncRecordToMongo('leads', updatedLeadRecord);
+
+  logAudit(
+    req.user?.id,
+    req.user?.name,
+    'UPDATE_LEAD',
+    'lead',
+    id,
+    `${req.user?.name || 'Employee'} updated lead ${lead.lead_code} (${updatedLeadRecord?.customer_name || lead.customer_name})`,
+    {
+      activityType: 'lead_updated',
+      userRole: req.user?.role,
+      previousData: {
+        stage_id: lead.stage_id,
+        assigned_agent_id: lead.assigned_agent_id,
+        priority: lead.priority,
+        estimated_deal_value: lead.estimated_deal_value
+      },
+      updatedData: {
+        stage_id: updatedLeadRecord?.stage_id,
+        assigned_agent_id: updatedLeadRecord?.assigned_agent_id,
+        priority: updatedLeadRecord?.priority,
+        estimated_deal_value: updatedLeadRecord?.estimated_deal_value
+      }
+    }
+  );
 
   return res.json({ message: 'Lead updated successfully' });
 };
@@ -1066,7 +1238,7 @@ export const updateLead = (req: AuthenticatedRequest, res: Response) => {
 // ================= UPDATE LEAD TAGS (REALTIME TOGGLE) =================
 export const updateLeadTags = (req: AuthenticatedRequest, res: Response) => {
   const id = paramId(req.params.id);
-  const lead = db.prepare('SELECT id, lead_code, customer_name, assigned_agent_id FROM leads WHERE id = ?').get(id) as any;
+  const lead = db.prepare('SELECT id, lead_code, customer_name, assigned_agent_id, created_by FROM leads WHERE id = ?').get(id) as any;
   if (!lead) return res.status(404).json({ error: 'Lead not found' });
   if (!assertLeadAccess(req.user, lead, res)) return;
 
@@ -1103,22 +1275,39 @@ export const updateLeadStage = (req: AuthenticatedRequest, res: Response) => {
   `).run(stage_id, lost_reason || null, id);
 
   // Log activity
+  const actId = `act-${Date.now()}`;
   db.prepare(`
     INSERT INTO lead_activities (id, lead_id, activity_type, title, notes, outcome, user_id, user_name)
     VALUES (?, ?, 'stage_change', 'Pipeline Stage Moved', ?, ?, ?, ?)
   `).run(
-    `act-${Date.now()}`,
+    actId,
     id,
     `Lead dragged to stage: ${targetStage.name}${lost_reason ? ` (Reason: ${lost_reason})` : ''}`,
     targetStage.name,
     req.user?.id,
     req.user?.name
   );
+  const stageActRow = db.prepare('SELECT * FROM lead_activities WHERE id = ?').get(actId);
+  if (stageActRow) syncRecordToMongo('lead_activities', stageActRow);
 
   const movedLeadRecord = db.prepare('SELECT * FROM leads WHERE id = ?').get(id);
   if (movedLeadRecord) syncRecordToMongo('leads', movedLeadRecord);
 
-  logAudit(req.user?.id, req.user?.name, 'STAGE_CHANGE', 'lead', id, `Moved lead ${lead.lead_code} to ${targetStage.name}`);
+  const prevStage = db.prepare('SELECT name FROM funnel_stages WHERE id = ?').get(lead.stage_id) as { name?: string } | undefined;
+  logAudit(
+    req.user?.id,
+    req.user?.name,
+    'STAGE_CHANGE',
+    'lead',
+    id,
+    `${req.user?.name || 'Employee'} moved lead ${lead.lead_code} (${lead.customer_name}) from ${prevStage?.name || lead.stage_id} to ${targetStage.name}`,
+    {
+      activityType: 'stage_changed',
+      userRole: req.user?.role,
+      previousData: { stage: prevStage?.name || lead.stage_id },
+      updatedData: { stage: targetStage.name, lost_reason: lost_reason || null }
+    }
+  );
 
   return res.json({ message: 'Lead stage updated successfully', stage_name: targetStage.name });
 };
@@ -1126,21 +1315,24 @@ export const updateLeadStage = (req: AuthenticatedRequest, res: Response) => {
 // Add Activity (Calls, WhatsApp, Notes, Quick Follow-up)
 export const addLeadActivity = (req: AuthenticatedRequest, res: Response) => {
   const { id } = req.params;
-  const { activity_type, title, notes, outcome, next_followup_at, follow_up_purpose } = req.body;
+  const { activity_type, title, notes, outcome, next_followup_at, follow_up_purpose, duration_seconds } = req.body;
 
   if (!activity_type || !title) {
     return res.status(400).json({ error: 'Activity type and title are required' });
   }
 
-  const lead = db.prepare('SELECT id, assigned_agent_id FROM leads WHERE id = ?').get(id) as any;
+  const lead = db.prepare('SELECT id, lead_code, customer_name, assigned_agent_id, created_by FROM leads WHERE id = ?').get(id) as any;
   if (!lead) return res.status(404).json({ error: 'Lead not found' });
   if (!assertLeadAccess(req.user, lead, res)) return;
 
   const actId = `act-${Date.now()}`;
+  const durSec = duration_seconds !== undefined && Number.isFinite(Number(duration_seconds)) ? Math.max(0, Math.round(Number(duration_seconds))) : null;
   db.prepare(`
-    INSERT INTO lead_activities (id, lead_id, activity_type, title, notes, outcome, user_id, user_name)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(actId, id, activity_type, title, notes || null, outcome || null, req.user?.id, req.user?.name);
+    INSERT INTO lead_activities (id, lead_id, activity_type, title, notes, outcome, duration_seconds, user_id, user_name)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(actId, id, activity_type, title, notes || null, outcome || null, durSec, req.user?.id, req.user?.name);
+  const createdActivity = db.prepare('SELECT * FROM lead_activities WHERE id = ?').get(actId);
+  if (createdActivity) syncRecordToMongo('lead_activities', createdActivity);
 
   // Update last_contacted_at on lead
   db.prepare(`UPDATE leads SET last_contacted_at = CURRENT_TIMESTAMP WHERE id = ?`).run(id);
@@ -1152,15 +1344,46 @@ export const addLeadActivity = (req: AuthenticatedRequest, res: Response) => {
       INSERT INTO follow_ups (id, lead_id, assigned_user_id, scheduled_at, purpose, notes, created_by)
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `).run(fupId, id, req.user?.id, next_followup_at, follow_up_purpose || 'Scheduled follow-up', notes || null, req.user?.id);
+    const createdFup = db.prepare('SELECT * FROM follow_ups WHERE id = ?').get(fupId);
+    if (createdFup) syncRecordToMongo('follow_ups', createdFup);
 
     db.prepare(`UPDATE leads SET next_followup_at = ? WHERE id = ?`).run(next_followup_at, id);
   }
+
+  const updatedLead = db.prepare('SELECT * FROM leads WHERE id = ?').get(id);
+  if (updatedLead) syncRecordToMongo('leads', updatedLead);
+
+  const mappedActType =
+    activity_type === 'call'
+      ? 'call_logged'
+      : activity_type === 'meeting'
+        ? 'meeting_scheduled'
+        : activity_type === 'note'
+          ? 'note_added'
+          : `${activity_type}_logged`;
+
+  logAudit(
+    req.user?.id,
+    req.user?.name,
+    `LOG_${String(activity_type).toUpperCase()}`,
+    'lead',
+    id,
+    `${req.user?.name || 'Employee'} logged ${activity_type} for ${lead.customer_name} (${lead.lead_code})${outcome ? `: ${outcome}` : ''}`,
+    {
+      activityType: mappedActType,
+      userRole: req.user?.role,
+      updatedData: { activity_type, title, outcome: outcome || null, duration_seconds: durSec, next_followup_at: next_followup_at || null }
+    }
+  );
 
   return res.status(201).json({ message: 'Activity logged successfully' });
 };
 
 // Bulk Assign Leads
 export const bulkAssignLeads = (req: AuthenticatedRequest, res: Response) => {
+  if (!canViewAllLeads(req.user)) {
+    return res.status(403).json({ error: 'Only administrators can bulk assign leads across users' });
+  }
   const { lead_ids, agent_id } = req.body;
   if (!Array.isArray(lead_ids) || !agent_id) {
     return res.status(400).json({ error: 'lead_ids array and agent_id are required' });
@@ -1174,23 +1397,60 @@ export const bulkAssignLeads = (req: AuthenticatedRequest, res: Response) => {
     INSERT INTO lead_activities (id, lead_id, activity_type, title, notes, user_id, user_name)
     VALUES (?, ?, 'agent_assignment', 'Bulk Assignment', ?, ?, ?)
   `);
+  const createdActIds: string[] = [];
 
   const tx = db.transaction((ids) => {
     for (const lid of ids) {
       updateStmt.run(agent_id, lid);
-      actStmt.run(`act-${Date.now()}-${lid}`, lid, `Bulk assigned to ${agent.name}`, req.user?.id, req.user?.name);
+      const actId = `act-${Date.now()}-${lid}`;
+      actStmt.run(actId, lid, `Bulk assigned to ${agent.name}`, req.user?.id, req.user?.name);
+      createdActIds.push(actId);
     }
   });
 
   tx(lead_ids);
+  for (const lid of lead_ids) {
+    const updatedLead = db.prepare('SELECT * FROM leads WHERE id = ?').get(lid);
+    if (updatedLead) syncRecordToMongo('leads', updatedLead);
+  }
+  for (const actId of createdActIds) {
+    const actRow = db.prepare('SELECT * FROM lead_activities WHERE id = ?').get(actId);
+    if (actRow) syncRecordToMongo('lead_activities', actRow);
+  }
+  logAudit(
+    req.user?.id,
+    req.user?.name,
+    'BULK_ASSIGN',
+    'lead',
+    lead_ids.slice(0, 20),
+    `${req.user?.name || 'Employee'} assigned ${lead_ids.length} leads to ${agent.name}`,
+    {
+      activityType: 'lead_assigned',
+      userRole: req.user?.role,
+      updatedData: { assigned_to: agent.name, count: lead_ids.length }
+    }
+  );
   return res.json({ message: `Successfully assigned ${lead_ids.length} leads to ${agent.name}` });
 };
 
 // Bulk Status Update
 export const bulkStatusUpdate = (req: AuthenticatedRequest, res: Response) => {
   const { lead_ids, stage_id } = req.body;
-  if (!Array.isArray(lead_ids) || !stage_id) {
+  if (!Array.isArray(lead_ids) || lead_ids.length === 0 || !stage_id) {
     return res.status(400).json({ error: 'lead_ids array and stage_id are required' });
+  }
+
+  let scopedLeadIds = lead_ids;
+  if (!canViewAllLeads(req.user)) {
+    const ownedRows = db
+      .prepare(
+        `SELECT id FROM leads WHERE id IN (${lead_ids.map(() => '?').join(',')}) AND (assigned_agent_id = ? OR (assigned_agent_id IS NULL AND created_by = ?))`
+      )
+      .all(...lead_ids, req.user!.id, req.user!.id) as Array<{ id: string }>;
+    scopedLeadIds = ownedRows.map((r) => r.id);
+    if (scopedLeadIds.length === 0) {
+      return res.status(403).json({ error: 'Unauthorized to update selected leads' });
+    }
   }
 
   const stage = db.prepare('SELECT name FROM funnel_stages WHERE id = ?').get(stage_id) as any;
@@ -1201,22 +1461,46 @@ export const bulkStatusUpdate = (req: AuthenticatedRequest, res: Response) => {
     INSERT INTO lead_activities (id, lead_id, activity_type, title, notes, outcome, user_id, user_name)
     VALUES (?, ?, 'stage_change', 'Bulk Stage Update', ?, ?, ?, ?)
   `);
+  const createdActIds: string[] = [];
 
   const tx = db.transaction((ids) => {
     for (const lid of ids) {
       updateStmt.run(stage_id, lid);
-      actStmt.run(`act-${Date.now()}-${lid}`, lid, `Bulk moved to ${stage.name}`, stage.name, req.user?.id, req.user?.name);
+      const actId = `act-${Date.now()}-${lid}`;
+      actStmt.run(actId, lid, `Bulk moved to ${stage.name}`, stage.name, req.user?.id, req.user?.name);
+      createdActIds.push(actId);
     }
   });
 
-  tx(lead_ids);
-  return res.json({ message: `Successfully moved ${lead_ids.length} leads to ${stage.name}` });
+  tx(scopedLeadIds);
+  for (const lid of scopedLeadIds) {
+    const updatedLead = db.prepare('SELECT * FROM leads WHERE id = ?').get(lid);
+    if (updatedLead) syncRecordToMongo('leads', updatedLead);
+  }
+  for (const actId of createdActIds) {
+    const actRow = db.prepare('SELECT * FROM lead_activities WHERE id = ?').get(actId);
+    if (actRow) syncRecordToMongo('lead_activities', actRow);
+  }
+  logAudit(
+    req.user?.id,
+    req.user?.name,
+    'BULK_STATUS',
+    'lead',
+    scopedLeadIds.slice(0, 20),
+    `${req.user?.name || 'Employee'} moved ${scopedLeadIds.length} leads to stage ${stage.name}`,
+    {
+      activityType: 'stage_changed',
+      userRole: req.user?.role,
+      updatedData: { stage: stage.name, count: scopedLeadIds.length }
+    }
+  );
+  return res.json({ message: `Successfully moved ${scopedLeadIds.length} leads to ${stage.name}` });
 };
 
 // ================= DELETE LEAD =================
 export const deleteLead = (req: AuthenticatedRequest, res: Response) => {
   const id = paramId(req.params.id);
-  const lead = db.prepare('SELECT id, lead_code, customer_name, is_converted, assigned_agent_id FROM leads WHERE id = ?').get(id) as any;
+  const lead = db.prepare('SELECT id, lead_code, customer_name, is_converted, assigned_agent_id, created_by FROM leads WHERE id = ?').get(id) as any;
   if (!lead) return res.status(404).json({ error: 'Lead not found' });
   if (!assertLeadAccess(req.user, lead, res)) return;
 
@@ -1226,6 +1510,9 @@ export const deleteLead = (req: AuthenticatedRequest, res: Response) => {
 
   db.prepare('DELETE FROM leads WHERE id = ?').run(id);
   deleteRecordFromMongo('leads', id);
+  deleteRecordsFromMongoWhere('lead_tags', { lead_id: id });
+  deleteRecordsFromMongoWhere('lead_activities', { lead_id: id });
+  deleteRecordsFromMongoWhere('follow_ups', { lead_id: id });
   logAudit(req.user?.id, req.user?.name, 'DELETE_LEAD', 'lead', id, `Deleted lead ${lead.lead_code} (${lead.customer_name})`);
 
   return res.json({ message: 'Lead deleted successfully' });
@@ -1248,6 +1535,8 @@ export const importLeads = (req: AuthenticatedRequest, res: Response) => {
       INSERT INTO lead_sources (id, name, icon, is_active)
       VALUES (?, ?, 'FileSpreadsheet', 1)
     `).run(srcId, sourceName);
+    const createdSrc = db.prepare('SELECT * FROM lead_sources WHERE id = ?').get(srcId);
+    if (createdSrc) syncRecordToMongo('lead_sources', createdSrc);
   }
 
   // Pre-load all funnel stages
@@ -1406,8 +1695,9 @@ export const importLeads = (req: AuthenticatedRequest, res: Response) => {
         setLeadTags(leadId, [matchedTagId]);
       }
 
+      const importActId = `act-${Date.now()}-${importedCount}`;
       insertActivityStmt.run(
-        `act-${Date.now()}-${importedCount}`,
+        importActId,
         leadId,
         `Imported lead via Excel/XLS batch from file`,
         req.user?.id,
@@ -1420,6 +1710,10 @@ export const importLeads = (req: AuthenticatedRequest, res: Response) => {
       const createdLead = db.prepare('SELECT * FROM leads WHERE id = ?').get(leadId);
       if (createdLead) {
         recordsToSyncMongo.push(createdLead);
+      }
+      const createdImportAct = db.prepare('SELECT * FROM lead_activities WHERE id = ?').get(importActId);
+      if (createdImportAct) {
+        syncRecordToMongo('lead_activities', createdImportAct);
       }
 
       if (importedLeadsSample.length < 5) {
@@ -1528,11 +1822,12 @@ export const convertLeadToCustomer = (req: AuthenticatedRequest, res: Response) 
     `).run(targetCustomerId, req.user?.id, stageId, lead.id);
 
     // Record activity
+    const convActId = `act-${Date.now()}`;
     db.prepare(`
       INSERT INTO lead_activities (id, lead_id, activity_type, title, notes, outcome, user_id, user_name)
       VALUES (?, ?, 'status_change', 'Lead Converted to Customer', ?, 'Converted', ?, ?)
     `).run(
-      `act-${Date.now()}`,
+      convActId,
       lead.id,
       isLinkedToExisting
         ? `Linked to existing customer profile (${existingCust.name} - ${existingCust.customer_code})`
@@ -1553,6 +1848,8 @@ export const convertLeadToCustomer = (req: AuthenticatedRequest, res: Response) 
     if (convertedLead) syncRecordToMongo('leads', convertedLead);
     const convertedCust = db.prepare('SELECT * FROM customers WHERE id = ?').get(targetCustomerId);
     if (convertedCust) syncRecordToMongo('customers', convertedCust);
+    const latestConvAct = db.prepare('SELECT * FROM lead_activities WHERE lead_id = ? ORDER BY rowid DESC LIMIT 1').get(lead.id);
+    if (latestConvAct) syncRecordToMongo('lead_activities', latestConvAct);
 
     logAudit(req.user?.id, req.user?.name, 'CONVERT_LEAD', 'lead', lead.id, `Converted lead ${lead.lead_code} to customer ${targetCustomerId}`);
 
@@ -1581,8 +1878,8 @@ export const getCustomers = (req: AuthenticatedRequest, res: Response) => {
   const params: any[] = [];
 
   if (!canViewAllLeads(req.user)) {
-    query += ` AND c.assigned_agent_id = ?`;
-    params.push(req.user!.id);
+    query += ` AND (c.assigned_agent_id = ? OR (c.assigned_agent_id IS NULL AND c.created_by = ?))`;
+    params.push(req.user!.id, req.user!.id);
   } else if (agent_id) {
     query += ` AND c.assigned_agent_id = ?`;
     params.push(agent_id);
@@ -1691,6 +1988,16 @@ export const createCustomer = (req: AuthenticatedRequest, res: Response) => {
   const createdCust = db.prepare('SELECT * FROM customers WHERE id = ?').get(id);
   if (createdCust) syncRecordToMongo('customers', createdCust);
 
+  logAudit(
+    req.user?.id,
+    req.user?.name,
+    'CREATE_CUSTOMER',
+    'customer',
+    id,
+    `${req.user?.name || 'Employee'} created customer ${name} (${customer_code})`,
+    { activityType: 'customer_created', userRole: req.user?.role, updatedData: { name, customer_code, phone } }
+  );
+
   return res.status(201).json({ message: 'Customer created successfully', id, customer_code });
 };
 
@@ -1723,18 +2030,39 @@ export const updateCustomer = (req: AuthenticatedRequest, res: Response) => {
     WHERE id = ?
   `).run(name, phone, phone_normalized, alternate_phone, email, company, city, address, nextAgentId, notes, id);
 
-  const updatedCust = db.prepare('SELECT * FROM customers WHERE id = ?').get(id);
+  const updatedCust = db.prepare('SELECT * FROM customers WHERE id = ?').get(id) as any;
   if (updatedCust) syncRecordToMongo('customers', updatedCust);
+
+  logAudit(
+    req.user?.id,
+    req.user?.name,
+    'UPDATE_CUSTOMER',
+    'customer',
+    id,
+    `${req.user?.name || 'Employee'} updated customer ${updatedCust?.name || existing.name} (${existing.customer_code})`,
+    {
+      activityType: 'customer_updated',
+      userRole: req.user?.role,
+      previousData: { name: existing.name, phone: existing.phone, city: existing.city, address: existing.address },
+      updatedData: { name: updatedCust?.name, phone: updatedCust?.phone, city: updatedCust?.city, address: updatedCust?.address }
+    }
+  );
 
   return res.json({ message: 'Customer updated successfully' });
 };
 
 // ================= ORDERS & MANUAL TRACKING CONTROLLERS =================
 export const getOrders = (req: AuthenticatedRequest, res: Response) => {
-  const { search, customer_id, order_status, payment_status, invoice_sent, phone, from_date, to_date, page = 1, limit = 50 } = req.query;
+  const { search, customer_id, order_status, payment_status, invoice_sent, phone, range, from_date, to_date, page = 1, limit = 50 } = req.query;
 
   let query = `
-    SELECT o.*, c.customer_code, u.name as assigned_staff_name
+    SELECT o.*,
+      c.customer_code,
+      COALESCE(NULLIF(o.customer_email, ''), c.email) as customer_email,
+      COALESCE(NULLIF(o.delivery_address, ''), NULLIF(c.address, ''), o.end_location) as delivery_address,
+      COALESCE(o.deposit_amount, CASE WHEN o.payment_status = 'Paid' THEN o.order_amount ELSE 0 END) as deposit_amount,
+      COALESCE(o.due_balance, MAX(0, o.order_amount - COALESCE(o.deposit_amount, CASE WHEN o.payment_status = 'Paid' THEN o.order_amount ELSE 0 END))) as due_balance,
+      u.name as assigned_staff_name
     FROM orders o
     LEFT JOIN customers c ON o.customer_id = c.id
     LEFT JOIN users u ON o.assigned_staff_id = u.id
@@ -1743,8 +2071,8 @@ export const getOrders = (req: AuthenticatedRequest, res: Response) => {
   const params: any[] = [];
 
   if (!canViewAllLeads(req.user)) {
-    query += ` AND (o.assigned_staff_id = ? OR c.assigned_agent_id = ?)`;
-    params.push(req.user!.id, req.user!.id);
+    query += ` AND (o.assigned_staff_id = ? OR o.created_by = ? OR c.assigned_agent_id = ?)`;
+    params.push(req.user!.id, req.user!.id, req.user!.id);
   }
 
   if (customer_id) {
@@ -1770,6 +2098,17 @@ export const getOrders = (req: AuthenticatedRequest, res: Response) => {
     query += ` AND o.customer_phone_normalized LIKE ?`;
     params.push(`%${pNorm}%`);
   }
+  if (range === 'today') {
+    query += ` AND date(o.order_date) = date('now')`;
+  } else if (range === '7d') {
+    query += ` AND date(o.order_date) >= date('now', '-7 days')`;
+  } else if (range === '30d') {
+    query += ` AND date(o.order_date) >= date('now', '-30 days')`;
+  } else if (range === 'this_month') {
+    query += ` AND strftime('%Y-%m', o.order_date) = strftime('%Y-%m', 'now')`;
+  } else if (range === 'last_month') {
+    query += ` AND strftime('%Y-%m', o.order_date) = strftime('%Y-%m', 'now', '-1 month')`;
+  }
   if (from_date) {
     query += ` AND date(o.order_date) >= date(?)`;
     params.push(from_date);
@@ -1784,7 +2123,11 @@ export const getOrders = (req: AuthenticatedRequest, res: Response) => {
     query += ` AND (
       o.order_code LIKE ?
       OR o.customer_name LIKE ?
+      OR COALESCE(o.customer_email, c.email, '') LIKE ?
+      OR COALESCE(o.delivery_address, c.address, '') LIKE ?
       OR o.product_name LIKE ?
+      OR COALESCE(o.product_details, '') LIKE ?
+      OR COALESCE(o.payment_method, '') LIKE ?
       OR o.start_location LIKE ?
       OR o.current_location LIKE ?
       OR o.end_location LIKE ?
@@ -1792,7 +2135,7 @@ export const getOrders = (req: AuthenticatedRequest, res: Response) => {
       OR o.customer_phone LIKE ?
       OR o.customer_phone_normalized LIKE ?
     )`;
-    params.push(s, s, s, s, s, s, s, s, sNorm);
+    params.push(s, s, s, s, s, s, s, s, s, s, s, s, sNorm);
   }
 
   query += ` ORDER BY o.order_date DESC`;
@@ -1818,7 +2161,14 @@ export const getOrders = (req: AuthenticatedRequest, res: Response) => {
 export const getOrderById = (req: AuthenticatedRequest, res: Response) => {
   const id = paramId(req.params.id);
   const order = db.prepare(`
-    SELECT o.*, c.customer_code, c.email as customer_email, c.address as customer_address, u.name as assigned_staff_name
+    SELECT o.*,
+      c.customer_code,
+      COALESCE(NULLIF(o.customer_email, ''), c.email) as customer_email,
+      COALESCE(NULLIF(o.delivery_address, ''), NULLIF(c.address, ''), o.end_location) as delivery_address,
+      c.address as customer_address,
+      COALESCE(o.deposit_amount, CASE WHEN o.payment_status = 'Paid' THEN o.order_amount ELSE 0 END) as deposit_amount,
+      COALESCE(o.due_balance, MAX(0, o.order_amount - COALESCE(o.deposit_amount, CASE WHEN o.payment_status = 'Paid' THEN o.order_amount ELSE 0 END))) as due_balance,
+      u.name as assigned_staff_name
     FROM orders o
     LEFT JOIN customers c ON o.customer_id = c.id
     LEFT JOIN users u ON o.assigned_staff_id = u.id
@@ -1841,10 +2191,18 @@ export const getOrderById = (req: AuthenticatedRequest, res: Response) => {
 export const createOrder = (req: AuthenticatedRequest, res: Response) => {
   const {
     customer_id,
+    customer_email,
+    customer_phone,
+    delivery_address,
+    order_date,
     product_name,
+    product_details,
     quantity,
     order_amount,
     payment_status,
+    payment_method,
+    deposit_amount,
+    shipping_date,
     invoice_sent,
     order_status,
     start_location,
@@ -1866,36 +2224,62 @@ export const createOrder = (req: AuthenticatedRequest, res: Response) => {
   const id = `ord-${Date.now()}`;
   const order_code = generateCode('ORD', 'orders', 'order_code');
   const initialStatus = order_status || 'Order Placed';
+  const finalEmail = (customer_email && String(customer_email).trim()) ? String(customer_email).trim() : (customer.email || null);
+  const finalPhone = (customer_phone && String(customer_phone).trim()) ? String(customer_phone).trim() : customer.phone;
+  const finalPhoneNorm = normalizePhone(finalPhone);
+  const finalAddress = (delivery_address && String(delivery_address).trim())
+    ? String(delivery_address).trim()
+    : (customer.address ? `${customer.address}${customer.city ? `, ${customer.city}` : ''}`.trim() : (customer.city || ''));
   const initialStartLocation = (start_location && String(start_location).trim()) ? String(start_location).trim() : 'New York Logistics Center';
   const initialEndLocation = (end_location && String(end_location).trim())
     ? String(end_location).trim()
-    : (customer.address ? `${customer.address}, ${customer.city || ''}`.trim() : (customer.city ? `${customer.city} Delivery Address` : 'Customer Delivery Address'));
+    : (finalAddress || 'Customer Delivery Address');
   const initialLocation = (current_location && String(current_location).trim()) ? String(current_location).trim() : initialStartLocation;
+  const totalAmt = Math.max(0, Number(order_amount) || 0);
+  const depositAmt =
+    deposit_amount !== undefined && deposit_amount !== ''
+      ? Math.max(0, Math.min(totalAmt, Number(deposit_amount) || 0))
+      : payment_status === 'Paid'
+        ? totalAmt
+        : 0;
+  const dueBal = Math.max(0, totalAmt - depositAmt);
+  const computedPaymentStatus =
+    payment_status || (dueBal === 0 && totalAmt > 0 ? 'Paid' : depositAmt > 0 ? 'Partial' : 'Pending');
+  const finalOrderDate = (order_date && String(order_date).trim()) ? String(order_date).trim() : new Date().toISOString();
   const invoiceFlag = invoice_sent ? 1 : 0;
   const staffId = canViewAllLeads(req.user)
     ? (assigned_staff_id || req.user?.id)
     : req.user?.id;
 
   const orderTx = db.transaction(() => {
-    // 1. Insert order with 3 locations
+    // 1. Insert order with 3 locations & full billing/shipping details
     db.prepare(`
       INSERT INTO orders (
         id, order_code, customer_id, customer_name, customer_phone, customer_phone_normalized,
-        product_name, quantity, order_amount, payment_status, invoice_sent, order_status,
-        start_location, current_location, end_location,
+        customer_email, delivery_address, order_date, product_name, product_details, quantity,
+        order_amount, payment_status, payment_method, deposit_amount, due_balance, shipping_date,
+        invoice_sent, order_status, start_location, current_location, end_location,
         expected_delivery_date, delivery_notes, assigned_staff_id, created_by
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
       order_code,
       customer.id,
       customer.name,
-      customer.phone,
-      customer.phone_normalized,
+      finalPhone,
+      finalPhoneNorm,
+      finalEmail,
+      finalAddress || null,
+      finalOrderDate,
       product_name,
+      product_details || null,
       Number(quantity) || 1,
-      Number(order_amount),
-      payment_status || 'Pending',
+      totalAmt,
+      computedPaymentStatus,
+      payment_method || 'Bank Transfer',
+      depositAmt,
+      dueBal,
+      shipping_date || null,
       invoiceFlag,
       initialStatus,
       initialStartLocation,
@@ -1908,12 +2292,13 @@ export const createOrder = (req: AuthenticatedRequest, res: Response) => {
     );
 
     // 2. Add initial tracking event
+    const trkId = `trk-${Date.now()}`;
     db.prepare(`
       INSERT INTO order_tracking (
         id, order_id, order_status, location, remarks, is_manual, updated_by_id, updated_by_name
       ) VALUES (?, ?, ?, ?, ?, 1, ?, ?)
     `).run(
-      `trk-${Date.now()}`,
+      trkId,
       id,
       initialStatus,
       initialLocation,
@@ -1938,6 +2323,8 @@ export const createOrder = (req: AuthenticatedRequest, res: Response) => {
 
   const createdOrder = db.prepare('SELECT * FROM orders WHERE id = ?').get(id);
   if (createdOrder) syncRecordToMongo('orders', createdOrder);
+  const createdTrk = db.prepare('SELECT * FROM order_tracking WHERE order_id = ? ORDER BY rowid DESC LIMIT 1').get(id);
+  if (createdTrk) syncRecordToMongo('order_tracking', createdTrk);
   const updatedCustAfterOrder = db.prepare('SELECT * FROM customers WHERE id = ?').get(customer.id);
   if (updatedCustAfterOrder) syncRecordToMongo('customers', updatedCustAfterOrder);
 
@@ -1949,7 +2336,23 @@ export const createOrder = (req: AuthenticatedRequest, res: Response) => {
 // MANUAL LOCATION & STATUS UPDATE CONTROLLER (Supports 3 locations and tracking history)
 export const updateOrderLocationAndStatus = (req: AuthenticatedRequest, res: Response) => {
   const id = paramId(req.params.id);
-  const { current_location, start_location, end_location, order_status, remarks, payment_status, invoice_sent } = req.body;
+  const {
+    current_location,
+    start_location,
+    end_location,
+    order_status,
+    remarks,
+    payment_status,
+    invoice_sent,
+    customer_email,
+    customer_phone,
+    delivery_address,
+    product_details,
+    order_amount,
+    payment_method,
+    deposit_amount,
+    shipping_date
+  } = req.body;
 
   const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(id) as any;
   if (!order) return res.status(404).json({ error: 'Order not found' });
@@ -1965,7 +2368,18 @@ export const updateOrderLocationAndStatus = (req: AuthenticatedRequest, res: Res
     newLocation = newEndLocation;
   }
 
-  const newPayment = payment_status || order.payment_status;
+  const newTotalAmount = order_amount !== undefined ? Math.max(0, Number(order_amount) || 0) : Number(order.order_amount || 0);
+  const prevDeposit = order.deposit_amount !== undefined && order.deposit_amount !== null ? Number(order.deposit_amount) : (order.payment_status === 'Paid' ? newTotalAmount : 0);
+  const newDeposit = deposit_amount !== undefined ? Math.max(0, Math.min(newTotalAmount, Number(deposit_amount) || 0)) : prevDeposit;
+  const newDueBalance = Math.max(0, newTotalAmount - newDeposit);
+  const newPayment = payment_status || (newDueBalance === 0 && newTotalAmount > 0 ? 'Paid' : newDeposit > 0 ? 'Partial' : order.payment_status);
+  const newPaymentMethod = payment_method !== undefined ? payment_method : (order.payment_method || 'Bank Transfer');
+  const newShippingDate = shipping_date !== undefined ? (shipping_date || null) : (order.shipping_date || null);
+  const newEmail = customer_email !== undefined ? (customer_email || null) : order.customer_email;
+  const newPhone = customer_phone && String(customer_phone).trim() ? String(customer_phone).trim() : order.customer_phone;
+  const newPhoneNorm = normalizePhone(newPhone);
+  const newAddress = delivery_address !== undefined ? (delivery_address || null) : order.delivery_address;
+  const newProductDetails = product_details !== undefined ? (product_details || null) : order.product_details;
   const newInvoiceSent = invoice_sent !== undefined ? (invoice_sent ? 1 : 0) : (order.invoice_sent || 0);
 
   const updateTx = db.transaction(() => {
@@ -1977,11 +2391,39 @@ export const updateOrderLocationAndStatus = (req: AuthenticatedRequest, res: Res
         end_location = ?,
         order_status = ?,
         payment_status = ?,
+        payment_method = ?,
+        order_amount = ?,
+        deposit_amount = ?,
+        due_balance = ?,
+        shipping_date = ?,
+        customer_email = ?,
+        customer_phone = ?,
+        customer_phone_normalized = ?,
+        delivery_address = ?,
+        product_details = ?,
         invoice_sent = ?,
         last_location_update = CURRENT_TIMESTAMP,
         updated_at = CURRENT_TIMESTAMP
       WHERE id = ?
-    `).run(newStartLocation, newLocation, newEndLocation, newStatus, newPayment, newInvoiceSent, id);
+    `).run(
+      newStartLocation,
+      newLocation,
+      newEndLocation,
+      newStatus,
+      newPayment,
+      newPaymentMethod,
+      newTotalAmount,
+      newDeposit,
+      newDueBalance,
+      newShippingDate,
+      newEmail,
+      newPhone,
+      newPhoneNorm,
+      newAddress,
+      newProductDetails,
+      newInvoiceSent,
+      id
+    );
 
     // 2. Create permanent tracking entry
     db.prepare(`
@@ -2008,6 +2450,8 @@ export const updateOrderLocationAndStatus = (req: AuthenticatedRequest, res: Res
 
   const updatedOrder = db.prepare('SELECT * FROM orders WHERE id = ?').get(id);
   if (updatedOrder) syncRecordToMongo('orders', updatedOrder);
+  const latestTrk = db.prepare('SELECT * FROM order_tracking WHERE order_id = ? ORDER BY rowid DESC LIMIT 1').get(id);
+  if (latestTrk) syncRecordToMongo('order_tracking', latestTrk);
   const updatedCustAfterLocation = db.prepare('SELECT * FROM customers WHERE id = ?').get(order.customer_id);
   if (updatedCustAfterLocation) syncRecordToMongo('customers', updatedCustAfterLocation);
 
@@ -2048,8 +2492,8 @@ export const getFollowUps = (req: AuthenticatedRequest, res: Response) => {
 
   // Scoped users only see their own follow-ups
   if (!canViewAllLeads(req.user)) {
-    query += ` AND f.assigned_user_id = ?`;
-    params.push(req.user!.id);
+    query += ` AND (f.assigned_user_id = ? OR (f.assigned_user_id IS NULL AND f.created_by = ?))`;
+    params.push(req.user!.id, req.user!.id);
   } else if (assigned_user_id) {
     query += ` AND f.assigned_user_id = ?`;
     params.push(assigned_user_id);
@@ -2095,6 +2539,9 @@ export const completeFollowUp = (req: AuthenticatedRequest, res: Response) => {
     return res.status(403).json({ error: 'Unauthorized to complete this follow-up' });
   }
 
+  let createdActId = '';
+  let createdNextFupId = '';
+
   const tx = db.transaction(() => {
     // 1. Mark completed
     db.prepare(`
@@ -2109,10 +2556,11 @@ export const completeFollowUp = (req: AuthenticatedRequest, res: Response) => {
 
     // 2. Add activity if associated with lead
     if (fup.lead_id) {
+      createdActId = `act-${Date.now()}`;
       db.prepare(`
         INSERT INTO lead_activities (id, lead_id, activity_type, title, notes, outcome, user_id, user_name)
         VALUES (?, ?, 'call', 'Follow-up Completed', ?, ?, ?, ?)
-      `).run(`act-${Date.now()}`, fup.lead_id, notes || fup.purpose, outcome || 'Completed', req.user?.id, req.user?.name);
+      `).run(createdActId, fup.lead_id, notes || fup.purpose, outcome || 'Completed', req.user?.id, req.user?.name);
     }
 
     // 3. Update tags if passed
@@ -2122,12 +2570,12 @@ export const completeFollowUp = (req: AuthenticatedRequest, res: Response) => {
 
     // 4. If user requested another follow-up immediately
     if (schedule_next && next_scheduled_at) {
-      const nextId = `fup-${Date.now()}-next`;
+      createdNextFupId = `fup-${Date.now()}-next`;
       db.prepare(`
         INSERT INTO follow_ups (id, lead_id, customer_id, assigned_user_id, scheduled_at, purpose, notes, created_by)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
-        nextId,
+        createdNextFupId,
         fup.lead_id,
         fup.customer_id,
         fup.assigned_user_id,
@@ -2144,6 +2592,34 @@ export const completeFollowUp = (req: AuthenticatedRequest, res: Response) => {
   });
 
   tx();
+  const completedFup = db.prepare('SELECT * FROM follow_ups WHERE id = ?').get(id);
+  if (completedFup) syncRecordToMongo('follow_ups', completedFup);
+  if (createdActId) {
+    const actRow = db.prepare('SELECT * FROM lead_activities WHERE id = ?').get(createdActId);
+    if (actRow) syncRecordToMongo('lead_activities', actRow);
+  }
+  if (createdNextFupId) {
+    const nextFupRow = db.prepare('SELECT * FROM follow_ups WHERE id = ?').get(createdNextFupId);
+    if (nextFupRow) syncRecordToMongo('follow_ups', nextFupRow);
+  }
+  if (fup.lead_id && schedule_next && next_scheduled_at) {
+    const updatedLead = db.prepare('SELECT * FROM leads WHERE id = ?').get(fup.lead_id);
+    if (updatedLead) syncRecordToMongo('leads', updatedLead);
+  }
+  logAudit(
+    req.user?.id,
+    req.user?.name,
+    'COMPLETE_FOLLOWUP',
+    'follow_up',
+    id,
+    `${req.user?.name || 'Employee'} completed follow-up "${fup.purpose}" (${outcome || 'Completed'})`,
+    {
+      activityType: 'followup_completed',
+      userRole: req.user?.role,
+      previousData: { status: fup.status },
+      updatedData: { status: 'completed', outcome: outcome || 'Completed' }
+    }
+  );
   return res.json({ message: 'Follow-up completed successfully' });
 };
 
@@ -2167,13 +2643,37 @@ export const rescheduleFollowUp = (req: AuthenticatedRequest, res: Response) => 
     WHERE id = ?
   `).run(scheduled_at, notes, id);
 
+  const rescheduledFup = db.prepare('SELECT * FROM follow_ups WHERE id = ?').get(id);
+  if (rescheduledFup) syncRecordToMongo('follow_ups', rescheduledFup);
+
   if (fup.lead_id) {
     db.prepare('UPDATE leads SET next_followup_at = ? WHERE id = ?').run(scheduled_at, fup.lead_id);
+    const updatedLead = db.prepare('SELECT * FROM leads WHERE id = ?').get(fup.lead_id);
+    if (updatedLead) syncRecordToMongo('leads', updatedLead);
+
+    const actId = `act-${Date.now()}`;
     db.prepare(`
       INSERT INTO lead_activities (id, lead_id, activity_type, title, notes, user_id, user_name)
       VALUES (?, ?, 'meeting', 'Follow-up Rescheduled', ?, ?, ?)
-    `).run(`act-${Date.now()}`, fup.lead_id, `Rescheduled to ${scheduled_at}. ${notes || ''}`, req.user?.id, req.user?.name);
+    `).run(actId, fup.lead_id, `Rescheduled to ${scheduled_at}. ${notes || ''}`, req.user?.id, req.user?.name);
+    const actRow = db.prepare('SELECT * FROM lead_activities WHERE id = ?').get(actId);
+    if (actRow) syncRecordToMongo('lead_activities', actRow);
   }
+
+  logAudit(
+    req.user?.id,
+    req.user?.name,
+    'RESCHEDULE_FOLLOWUP',
+    'follow_up',
+    String(id),
+    `${req.user?.name || 'Employee'} rescheduled follow-up "${fup.purpose}" to ${scheduled_at}`,
+    {
+      activityType: 'followup_rescheduled',
+      userRole: req.user?.role,
+      previousData: { scheduled_at: fup.scheduled_at },
+      updatedData: { scheduled_at }
+    }
+  );
 
   return res.json({ message: 'Follow-up rescheduled successfully' });
 };
@@ -2197,17 +2697,40 @@ export const createFollowUp = (req: AuthenticatedRequest, res: Response) => {
     VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)
   `).run(id, lead_id || null, customer_id || null, assignedId, scheduled_at, purpose, notes || null, req.user?.id || null);
 
+  const createdFup = db.prepare('SELECT * FROM follow_ups WHERE id = ?').get(id);
+  if (createdFup) syncRecordToMongo('follow_ups', createdFup);
+
   if (Array.isArray(tag_ids)) {
     setFollowUpTags(id, tag_ids, lead_id);
   }
 
   if (lead_id) {
     db.prepare('UPDATE leads SET next_followup_at = ? WHERE id = ?').run(scheduled_at, lead_id);
+    const updatedLead = db.prepare('SELECT * FROM leads WHERE id = ?').get(lead_id);
+    if (updatedLead) syncRecordToMongo('leads', updatedLead);
+
+    const actId = `act-${Date.now()}`;
     db.prepare(`
       INSERT INTO lead_activities (id, lead_id, activity_type, title, notes, user_id, user_name)
       VALUES (?, ?, 'meeting', 'Follow-up Scheduled', ?, ?, ?)
-    `).run(`act-${Date.now()}`, lead_id, `Follow-up scheduled for ${scheduled_at}: ${purpose}`, req.user?.id, req.user?.name);
+    `).run(actId, lead_id, `Follow-up scheduled for ${scheduled_at}: ${purpose}`, req.user?.id, req.user?.name);
+    const actRow = db.prepare('SELECT * FROM lead_activities WHERE id = ?').get(actId);
+    if (actRow) syncRecordToMongo('lead_activities', actRow);
   }
+
+  logAudit(
+    req.user?.id,
+    req.user?.name,
+    'CREATE_FOLLOWUP',
+    'follow_up',
+    id,
+    `${req.user?.name || 'Employee'} scheduled follow-up "${purpose}" for ${scheduled_at}`,
+    {
+      activityType: /meeting|demo|visit/i.test(purpose) ? 'meeting_scheduled' : 'followup_scheduled',
+      userRole: req.user?.role,
+      updatedData: { purpose, scheduled_at, assigned_user_id: assignedId }
+    }
+  );
 
   return res.status(201).json({ message: 'Follow-up created successfully', id });
 };
@@ -2268,8 +2791,8 @@ export const globalSearch = (req: AuthenticatedRequest, res: Response) => {
   }
   customerSql += `)`;
   if (scoped) {
-    customerSql += ` AND c.assigned_agent_id = ?`;
-    custParams.push(req.user!.id);
+    customerSql += ` AND (c.assigned_agent_id = ? OR (c.assigned_agent_id IS NULL AND c.created_by = ?))`;
+    custParams.push(req.user!.id, req.user!.id);
   }
   customerSql += ` LIMIT 20`;
   const customers = db.prepare(customerSql).all(...custParams) as any[];
@@ -2295,8 +2818,8 @@ export const globalSearch = (req: AuthenticatedRequest, res: Response) => {
   }
   leadSql += `)`;
   if (scoped) {
-    leadSql += ` AND l.assigned_agent_id = ?`;
-    leadParams.push(req.user!.id);
+    leadSql += ` AND (l.assigned_agent_id = ? OR (l.assigned_agent_id IS NULL AND l.created_by = ?))`;
+    leadParams.push(req.user!.id, req.user!.id);
   }
   leadSql += ` LIMIT 20`;
   const leads = db.prepare(leadSql).all(...leadParams) as any[];
@@ -2327,8 +2850,8 @@ export const globalSearch = (req: AuthenticatedRequest, res: Response) => {
   }
   orderSql += `)`;
   if (scoped) {
-    orderSql += ` AND (o.assigned_staff_id = ? OR c.assigned_agent_id = ?)`;
-    orderParams.push(req.user!.id, req.user!.id);
+    orderSql += ` AND (o.assigned_staff_id = ? OR o.created_by = ? OR c.assigned_agent_id = ?)`;
+    orderParams.push(req.user!.id, req.user!.id, req.user!.id);
   }
   orderSql += ` ORDER BY o.order_date DESC LIMIT 30`;
   const orders = db.prepare(orderSql).all(...orderParams) as any[];
@@ -2353,7 +2876,7 @@ export const globalSearch = (req: AuthenticatedRequest, res: Response) => {
 
 // ================= DASHBOARD & ANALYTICS CONTROLLER =================
 export const getAnalytics = (req: AuthenticatedRequest, res: Response) => {
-  const { range = '30d', from, to } = req.query; // today, 7d, 30d, last_month, all, custom
+  const { range = 'this_month', from, to } = req.query; // today, 7d, 30d, this_month, last_month, all, custom
 
   let dateFilter = '';
   if (range === 'today') {
@@ -2362,6 +2885,8 @@ export const getAnalytics = (req: AuthenticatedRequest, res: Response) => {
     dateFilter = "AND date(created_at) >= date('now', '-7 days')";
   } else if (range === '30d') {
     dateFilter = "AND date(created_at) >= date('now', '-30 days')";
+  } else if (range === 'this_month') {
+    dateFilter = "AND strftime('%Y-%m', created_at) = strftime('%Y-%m', 'now')";
   } else if (range === 'last_month') {
     dateFilter = "AND strftime('%Y-%m', created_at) = strftime('%Y-%m', 'now', '-1 month')";
   } else if (range === 'custom' && from && to) {
@@ -2379,16 +2904,78 @@ export const getAnalytics = (req: AuthenticatedRequest, res: Response) => {
   if (scoped && !isSafeSqlId(uid)) {
     return res.status(400).json({ error: 'Invalid user context' });
   }
-  const leadScope = scoped ? `AND assigned_agent_id = '${uid}'` : '';
-  const leadScopeAliased = scoped ? `AND l.assigned_agent_id = '${uid}'` : '';
-  const fupScope = scoped ? `AND assigned_user_id = '${uid}'` : '';
+  const leadScope = scoped ? `AND (assigned_agent_id = '${uid}' OR (assigned_agent_id IS NULL AND created_by = '${uid}'))` : '';
+  const leadScopeAliased = scoped ? `AND (l.assigned_agent_id = '${uid}' OR (l.assigned_agent_id IS NULL AND l.created_by = '${uid}'))` : '';
+  const fupScope = scoped ? `AND (assigned_user_id = '${uid}' OR (assigned_user_id IS NULL AND created_by = '${uid}'))` : '';
+  const fupScopeAliased = scoped ? `AND (f.assigned_user_id = '${uid}' OR (f.assigned_user_id IS NULL AND f.created_by = '${uid}'))` : '';
   const orderScope = scoped
-    ? `AND (assigned_staff_id = '${uid}' OR customer_id IN (SELECT id FROM customers WHERE assigned_agent_id = '${uid}'))`
+    ? `AND (assigned_staff_id = '${uid}' OR created_by = '${uid}' OR customer_id IN (SELECT id FROM customers WHERE assigned_agent_id = '${uid}'))`
+    : '';
+  const orderScopeAliased = scoped
+    ? `AND (o.assigned_staff_id = '${uid}' OR o.created_by = '${uid}' OR o.customer_id IN (SELECT id FROM customers WHERE assigned_agent_id = '${uid}'))`
     : '';
 
-  // 1. Total Leads
+  // 1. Total Leads, New Leads, Hot Leads & Lead Invoices Sent
   const totalLeadsRow = db.prepare(`SELECT count(*) as count FROM leads WHERE 1=1 ${dateFilter} ${leadScope}`).get() as { count: number };
   const totalLeads = totalLeadsRow.count;
+
+  const leadAliasedDateFilter = dateFilter.replace(/created_at/g, 'l.created_at');
+  const newLeadsRow = db.prepare(`
+    SELECT count(*) as count FROM leads l
+    LEFT JOIN funnel_stages fs ON fs.id = l.stage_id
+    WHERE (l.stage_id = 'stg-1' OR fs.name = 'New Lead') ${leadAliasedDateFilter} ${leadScopeAliased}
+  `).get() as { count: number };
+  const newLeads = newLeadsRow.count;
+
+  const hotLeadsRow = db.prepare(`
+    SELECT count(DISTINCT l.id) as count FROM leads l
+    JOIN lead_tags lt ON lt.lead_id = l.id
+    JOIN tags t ON t.id = lt.tag_id
+    WHERE LOWER(t.name) LIKE '%hot%' AND t.is_active = 1 ${leadAliasedDateFilter} ${leadScopeAliased}
+  `).get() as { count: number };
+  const hotLeads = hotLeadsRow.count;
+
+  const leadInvoicesSentRow = db.prepare(`
+    SELECT count(DISTINCT l.id) as count FROM leads l
+    WHERE (
+      l.stage_id = 'stg-7'
+      OR EXISTS (SELECT 1 FROM lead_tags lt JOIN tags t ON t.id = lt.tag_id WHERE lt.lead_id = l.id AND LOWER(t.name) LIKE '%invoice%' AND t.is_active = 1)
+      OR EXISTS (SELECT 1 FROM orders o LEFT JOIN customers c ON c.id = o.customer_id WHERE COALESCE(o.invoice_sent, 0) = 1 AND (c.linked_lead_id = l.id OR l.converted_customer_id = o.customer_id))
+    ) ${leadAliasedDateFilter} ${leadScopeAliased}
+  `).get() as { count: number };
+  const leadInvoicesSent = leadInvoicesSentRow.count;
+
+  // Total Calls (all calls: new lead/lead calls + follow-up calls)
+  const callActDateFilter = dateFilter.replace(/created_at/g, 'la.created_at');
+  const callActScope = scoped ? `AND (la.user_id = '${uid}' OR l.assigned_agent_id = '${uid}')` : '';
+  const leadCallStats = db.prepare(`
+    SELECT
+      COUNT(*) as total_lead_calls,
+      SUM(CASE WHEN la.title = 'Follow-up Completed' THEN 1 ELSE 0 END) as followup_lead_calls
+    FROM lead_activities la
+    LEFT JOIN leads l ON l.id = la.lead_id
+    WHERE la.activity_type = 'call' ${callActDateFilter} ${callActScope}
+  `).get() as { total_lead_calls: number; followup_lead_calls: number };
+
+  const fupCallDateFilter = dateFilter.replace(/created_at/g, 'COALESCE(f.completed_at, f.scheduled_at)');
+  const fupOnlyCallsRow = db.prepare(`
+    SELECT COUNT(*) as count FROM follow_ups f
+    WHERE f.status = 'completed'
+      ${fupCallDateFilter}
+      ${fupScopeAliased}
+      AND (
+        f.lead_id IS NULL
+        OR NOT EXISTS (
+          SELECT 1 FROM lead_activities la
+          WHERE la.lead_id = f.lead_id AND la.activity_type = 'call' AND la.title = 'Follow-up Completed'
+        )
+      )
+  `).get() as { count: number };
+
+  const totalLeadCalls = leadCallStats?.total_lead_calls || 0;
+  const followUpCalls = (leadCallStats?.followup_lead_calls || 0) + (fupOnlyCallsRow?.count || 0);
+  const newLeadCalls = Math.max(0, totalLeadCalls - (leadCallStats?.followup_lead_calls || 0));
+  const totalCalls = totalLeadCalls + (fupOnlyCallsRow?.count || 0);
 
   // 2. Pending Follow-ups
   const pendingFollowUpsRow = db.prepare(`
@@ -2423,7 +3010,7 @@ export const getAnalytics = (req: AuthenticatedRequest, res: Response) => {
   const invoicesPending = invoiceStats?.invoices_pending || 0;
 
   const duePaymentRow = db.prepare(`
-    SELECT count(*) as count, COALESCE(SUM(order_amount), 0) as due_amount
+    SELECT count(*) as count, COALESCE(SUM(COALESCE(due_balance, MAX(0, order_amount - COALESCE(deposit_amount, 0)))), 0) as due_amount
     FROM orders
     WHERE payment_status IN ('Pending', 'Partial') ${orderDateFilter} ${orderScope}
   `).get() as { count: number; due_amount: number };
@@ -2453,7 +3040,7 @@ export const getAnalytics = (req: AuthenticatedRequest, res: Response) => {
     ORDER BY total DESC
   `).all();
 
-  // Agent Performance
+  // Agent Performance (dynamically includes all active non-admin roles)
   const agentPerformance = db.prepare(`
     SELECT u.name as agent_name, u.avatar,
       COUNT(l.id) as total_leads,
@@ -2461,7 +3048,7 @@ export const getAnalytics = (req: AuthenticatedRequest, res: Response) => {
       COALESCE(SUM(l.estimated_deal_value), 0) as total_deal_value
     FROM users u
     LEFT JOIN leads l ON l.assigned_agent_id = u.id ${dateFilter.replace(/created_at/g, 'l.created_at')}
-    WHERE u.role IN ('agent', 'manager') ${scoped ? `AND u.id = '${uid}'` : ''}
+    WHERE u.role != 'admin' AND (u.status IS NULL OR u.status = 'active') ${scoped ? `AND u.id = '${uid}'` : ''}
     GROUP BY u.id
     ORDER BY converted_leads DESC, total_leads DESC
   `).all();
@@ -2484,7 +3071,7 @@ export const getAnalytics = (req: AuthenticatedRequest, res: Response) => {
     FROM follow_ups f
     LEFT JOIN leads l ON f.lead_id = l.id
     LEFT JOIN users u ON f.assigned_user_id = u.id
-    WHERE f.scheduled_at < datetime('now') AND f.status = 'pending' ${fupScope.replace(/assigned_user_id/, 'f.assigned_user_id')}
+    WHERE f.scheduled_at < datetime('now') AND f.status = 'pending' ${fupScopeAliased}
     ORDER BY f.scheduled_at ASC
     LIMIT 5
   `).all();
@@ -2494,7 +3081,7 @@ export const getAnalytics = (req: AuthenticatedRequest, res: Response) => {
     FROM follow_ups f
     LEFT JOIN leads l ON f.lead_id = l.id
     LEFT JOIN users u ON f.assigned_user_id = u.id
-    WHERE f.scheduled_at >= datetime('now') AND f.status = 'pending' ${fupScope.replace(/assigned_user_id/, 'f.assigned_user_id')}
+    WHERE f.scheduled_at >= datetime('now') AND f.status = 'pending' ${fupScopeAliased}
     ORDER BY f.scheduled_at ASC
     LIMIT 5
   `).all();
@@ -2514,7 +3101,7 @@ export const getAnalytics = (req: AuthenticatedRequest, res: Response) => {
     SELECT o.*, c.customer_code
     FROM orders o
     LEFT JOIN customers c ON o.customer_id = c.id
-    WHERE 1=1 ${orderScope.replace(/assigned_staff_id/g, 'o.assigned_staff_id').replace(/customer_id/g, 'o.customer_id')}
+    WHERE 1=1 ${orderScopeAliased}
     ORDER BY o.order_date DESC
     LIMIT 6
   `).all();
@@ -2522,6 +3109,12 @@ export const getAnalytics = (req: AuthenticatedRequest, res: Response) => {
   return res.json({
     metrics: {
       totalLeads,
+      newLeads,
+      hotLeads,
+      totalCalls,
+      newLeadCalls,
+      followUpCalls,
+      leadInvoicesSent,
       pendingFollowUps,
       overdueFollowUpsCount,
       invoicesSent,

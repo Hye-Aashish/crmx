@@ -37,12 +37,18 @@ app.use(express.json({ limit: '100kb' }));
 
 initDatabase();
 
-connectMongoDB().catch((err) => {
-  console.error('MongoDB startup error:', err);
-});
-
 app.use('/api', apiRouter);
 
-app.listen(PORT, () => {
-  console.log(`🚀 CRM Backend Server running at http://localhost:${PORT}`);
-});
+async function startServer() {
+  try {
+    await connectMongoDB();
+  } catch (err) {
+    console.error('MongoDB startup error:', err);
+  }
+
+  app.listen(PORT, () => {
+    console.log(`🚀 CRM Backend Server running at http://localhost:${PORT}`);
+  });
+}
+
+startServer();

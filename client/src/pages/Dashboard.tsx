@@ -9,7 +9,10 @@ import {
   Layers,
   FileText,
   Wallet,
-  Calendar
+  Calendar,
+  UserPlus,
+  Flame,
+  PhoneCall
 } from 'lucide-react';
 import { api } from '../services/api';
 import { DashboardMetrics } from '../types';
@@ -26,7 +29,7 @@ const daysAgoISO = (days: number) => {
 };
 
 export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
-  const [range, setRange] = useState<string>('30d');
+  const [range, setRange] = useState<string>('this_month');
   const [customFrom, setCustomFrom] = useState<string>(daysAgoISO(30));
   const [customTo, setCustomTo] = useState<string>(todayISO());
   const [appliedFrom, setAppliedFrom] = useState<string>('');
@@ -76,6 +79,12 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
 
   const metrics: DashboardMetrics = data?.metrics || {
     totalLeads: 0,
+    newLeads: 0,
+    hotLeads: 0,
+    totalCalls: 0,
+    newLeadCalls: 0,
+    followUpCalls: 0,
+    leadInvoicesSent: 0,
     pendingFollowUps: 0,
     overdueFollowUpsCount: 0,
     invoicesSent: 0,
@@ -89,26 +98,26 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
   return (
     <div className="page-wrap space-y-5 sm:space-y-6">
       {/* Top Banner & Date Filter */}
-      <div className="flex flex-col gap-3 sm:gap-4">
-        <div>
-          <h1 className="font-display text-xl sm:text-2xl font-extrabold text-slate-900 tracking-tight flex items-center gap-2">
-            <span className="inline-flex items-center justify-center w-9 h-9 sm:w-10 sm:h-10 rounded-2xl bg-emerald-50 text-emerald-700 ring-1 ring-emerald-100 shrink-0">
-              <TrendingUp className="w-5 h-5 sm:w-5 sm:h-5" />
-            </span>
-            <span className="leading-tight">CRM & Order Fulfillment Dashboard</span>
-          </h1>
-          <p className="text-xs sm:text-sm text-slate-500 mt-1 sm:ml-[3.25rem]">
-            Real-time pipeline metrics, conversion performance & 3-location order tracking.
-          </p>
-        </div>
+      <div className="space-y-3">
+        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 sm:gap-4">
+          <div className="min-w-0">
+            <h1 className="font-display text-xl sm:text-2xl font-extrabold text-slate-900 tracking-tight flex items-center gap-2.5">
+              <span className="inline-flex items-center justify-center w-9 h-9 sm:w-10 sm:h-10 rounded-2xl bg-emerald-50 text-emerald-700 ring-1 ring-emerald-100 shrink-0">
+                <TrendingUp className="w-5 h-5" />
+              </span>
+              <span className="leading-tight">CRM & Order Fulfillment Dashboard</span>
+            </h1>
+            <p className="text-xs sm:text-sm text-slate-500 mt-1 sm:ml-[3.25rem]">
+              Real-time pipeline metrics, conversion performance & 3-location order tracking.
+            </p>
+          </div>
 
-        {/* Date Filter Pills + Custom Range */}
-        <div className="w-full space-y-2">
-          <div className="flex flex-wrap items-center gap-1.5 p-1 bg-white/90 backdrop-blur-sm border border-emerald-900/5 rounded-2xl shadow-[0_8px_24px_rgba(16,185,129,0.05)]">
+          {/* Date Filter Pills */}
+          <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-white/95 backdrop-blur-sm border border-emerald-900/10 rounded-2xl shadow-[0_8px_24px_rgba(16,185,129,0.06)] w-fit max-w-full shrink-0 self-start lg:self-auto">
             {[
               { id: 'today', label: 'Today' },
               { id: '7d', label: 'Last 7 Days' },
-              { id: '30d', label: 'This Month' },
+              { id: 'this_month', label: 'This Month' },
               { id: 'last_month', label: 'Last Month' },
               { id: 'all', label: 'All Time' },
               { id: 'custom', label: 'Custom' }
@@ -116,7 +125,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
               <button
                 key={item.id}
                 onClick={() => handleSelectRange(item.id)}
-                className={`px-2.5 sm:px-3 py-1.5 rounded-xl text-[11px] sm:text-xs font-semibold transition-all ${
+                className={`px-2.5 sm:px-3 py-1.5 rounded-xl text-[11px] sm:text-xs font-semibold whitespace-nowrap transition-all ${
                   range === item.id
                     ? 'bg-emerald-600 text-white shadow-md shadow-emerald-600/25'
                     : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
@@ -133,50 +142,50 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
               </button>
             ))}
           </div>
-
-          {range === 'custom' && (
-            <div className="flex flex-col sm:flex-row sm:items-end gap-2 p-3 bg-white border border-emerald-200 rounded-xl shadow-xs">
-              <div className="flex-1 min-w-0">
-                <label className="block text-[11px] font-bold text-slate-500 mb-1">From Date</label>
-                <input
-                  type="date"
-                  value={customFrom}
-                  max={customTo || todayISO()}
-                  onChange={(e) => setCustomFrom(e.target.value)}
-                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-medium text-slate-800 focus:outline-none focus:border-emerald-600"
-                />
-              </div>
-              <div className="flex-1 min-w-0">
-                <label className="block text-[11px] font-bold text-slate-500 mb-1">To Date</label>
-                <input
-                  type="date"
-                  value={customTo}
-                  min={customFrom}
-                  max={todayISO()}
-                  onChange={(e) => setCustomTo(e.target.value)}
-                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-medium text-slate-800 focus:outline-none focus:border-emerald-600"
-                />
-              </div>
-              <button
-                type="button"
-                onClick={handleApplyCustom}
-                disabled={!customFrom || !customTo}
-                className="w-full sm:w-auto px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-bold rounded-lg transition-colors"
-              >
-                Apply Range
-              </button>
-              {appliedFrom && appliedTo && (
-                <p className="text-[11px] text-emerald-700 font-semibold sm:pb-2 sm:whitespace-nowrap">
-                  {appliedFrom} → {appliedTo}
-                </p>
-              )}
-            </div>
-          )}
         </div>
+
+        {range === 'custom' && (
+          <div className="flex flex-col sm:flex-row sm:items-end gap-2 p-3 bg-white border border-emerald-200 rounded-xl shadow-xs">
+            <div className="flex-1 min-w-0">
+              <label className="block text-[11px] font-bold text-slate-500 mb-1">From Date</label>
+              <input
+                type="date"
+                value={customFrom}
+                max={customTo || todayISO()}
+                onChange={(e) => setCustomFrom(e.target.value)}
+                className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-medium text-slate-800 focus:outline-none focus:border-emerald-600"
+              />
+            </div>
+            <div className="flex-1 min-w-0">
+              <label className="block text-[11px] font-bold text-slate-500 mb-1">To Date</label>
+              <input
+                type="date"
+                value={customTo}
+                min={customFrom}
+                max={todayISO()}
+                onChange={(e) => setCustomTo(e.target.value)}
+                className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-medium text-slate-800 focus:outline-none focus:border-emerald-600"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={handleApplyCustom}
+              disabled={!customFrom || !customTo}
+              className="w-full sm:w-auto px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-bold rounded-lg transition-colors"
+            >
+              Apply Range
+            </button>
+            {appliedFrom && appliedTo && (
+              <p className="text-[11px] text-emerald-700 font-semibold sm:pb-2 sm:whitespace-nowrap">
+                {appliedFrom} → {appliedTo}
+              </p>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Primary KPI Cards */}
-      <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 sm:gap-5">
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-5">
         {/* 1. Total Leads */}
         <div
           onClick={() => onNavigate('leads')}
@@ -192,7 +201,19 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
             <span className="text-2xl sm:text-3xl font-extrabold text-slate-900">
               {loading ? '...' : metrics.totalLeads}
             </span>
-            <span className="text-[10px] sm:text-xs text-emerald-700 font-semibold">All time range</span>
+            <span className="text-[10px] sm:text-xs text-emerald-700 font-semibold">
+              {range === 'today'
+                ? 'Today'
+                : range === '7d'
+                  ? 'Last 7 days'
+                  : range === 'this_month'
+                    ? 'This month'
+                    : range === 'last_month'
+                      ? 'Last month'
+                      : range === 'custom'
+                        ? 'Custom range'
+                        : 'All time range'}
+            </span>
           </div>
           <div className="mt-3 flex items-center text-xs text-slate-500 font-medium">
             <span>View all leads</span>
@@ -201,7 +222,85 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
           <div className="absolute top-0 left-0 right-0 h-1 bg-emerald-600"></div>
         </div>
 
-        {/* 2. Follow-ups Pending */}
+        {/* 2. New Leads (Newly Added Leads) */}
+        <div
+          onClick={() => onNavigate('leads', 'new')}
+          className="crm-card p-3.5 sm:p-5 hover:border-indigo-300 hover:-translate-y-0.5 transition-all cursor-pointer relative overflow-hidden group"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[10px] sm:text-xs font-bold uppercase tracking-wider text-slate-400">New Leads</span>
+            <div className="w-8 h-8 sm:w-10 sm:h-10 rounded-xl bg-indigo-50 text-indigo-700 flex items-center justify-center group-hover:scale-110 transition-transform shrink-0">
+              <UserPlus className="w-4 h-4 sm:w-5 sm:h-5" />
+            </div>
+          </div>
+          <div className="mt-3 sm:mt-4 flex items-baseline gap-2 flex-wrap">
+            <span className="text-2xl sm:text-3xl font-extrabold text-slate-900">
+              {loading ? '...' : metrics.newLeads ?? 0}
+            </span>
+            <span className="text-xs font-bold px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800">
+              New Stage
+            </span>
+          </div>
+          <div className="mt-3 flex items-center text-xs text-slate-500 font-medium">
+            <span>Newly added leads</span>
+            <ChevronRight className="w-3.5 h-3.5 ml-auto text-slate-400 group-hover:translate-x-1 transition-transform" />
+          </div>
+          <div className="absolute top-0 left-0 right-0 h-1 bg-indigo-500"></div>
+        </div>
+
+        {/* 3. Hot Leads */}
+        <div
+          onClick={() => onNavigate('leads', 'hot')}
+          className="crm-card p-3.5 sm:p-5 hover:border-orange-300 hover:-translate-y-0.5 transition-all cursor-pointer relative overflow-hidden group"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[10px] sm:text-xs font-bold uppercase tracking-wider text-slate-400">Hot Leads</span>
+            <div className="w-8 h-8 sm:w-10 sm:h-10 rounded-xl bg-orange-50 text-orange-600 flex items-center justify-center group-hover:scale-110 transition-transform shrink-0">
+              <Flame className="w-4 h-4 sm:w-5 sm:h-5" />
+            </div>
+          </div>
+          <div className="mt-3 sm:mt-4 flex items-baseline gap-2 flex-wrap">
+            <span className="text-2xl sm:text-3xl font-extrabold text-slate-900">
+              {loading ? '...' : metrics.hotLeads ?? 0}
+            </span>
+            <span className="text-xs font-bold px-2 py-0.5 rounded-full bg-orange-100 text-orange-700">
+              Hot Tag
+            </span>
+          </div>
+          <div className="mt-3 flex items-center text-xs text-slate-500 font-medium">
+            <span>View hot priority leads</span>
+            <ChevronRight className="w-3.5 h-3.5 ml-auto text-slate-400 group-hover:translate-x-1 transition-transform" />
+          </div>
+          <div className="absolute top-0 left-0 right-0 h-1 bg-orange-500"></div>
+        </div>
+
+        {/* 4. Total Calls (New Lead + Follow-up Calls) */}
+        <div
+          onClick={() => onNavigate('employees', 'calls')}
+          className="crm-card p-3.5 sm:p-5 hover:border-cyan-300 hover:-translate-y-0.5 transition-all cursor-pointer relative overflow-hidden group"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[10px] sm:text-xs font-bold uppercase tracking-wider text-slate-400">Total Calls</span>
+            <div className="w-8 h-8 sm:w-10 sm:h-10 rounded-xl bg-cyan-50 text-cyan-700 flex items-center justify-center group-hover:scale-110 transition-transform shrink-0">
+              <PhoneCall className="w-4 h-4 sm:w-5 sm:h-5" />
+            </div>
+          </div>
+          <div className="mt-3 sm:mt-4 flex items-baseline gap-2 flex-wrap">
+            <span className="text-2xl sm:text-3xl font-extrabold text-slate-900">
+              {loading ? '...' : metrics.totalCalls ?? 0}
+            </span>
+            <span className="text-[11px] font-semibold text-cyan-800 bg-cyan-50 px-2 py-0.5 rounded-full">
+              {metrics.newLeadCalls ?? 0} lead • {metrics.followUpCalls ?? 0} follow-up
+            </span>
+          </div>
+          <div className="mt-3 flex items-center text-xs text-slate-500 font-medium">
+            <span>All lead & follow-up calls</span>
+            <ChevronRight className="w-3.5 h-3.5 ml-auto text-slate-400 group-hover:translate-x-1 transition-transform" />
+          </div>
+          <div className="absolute top-0 left-0 right-0 h-1 bg-cyan-600"></div>
+        </div>
+
+        {/* 5. Follow-ups Pending */}
         <div
           onClick={() => onNavigate('followups', metrics.overdueFollowUpsCount > 0 ? 'overdue' : 'today')}
           className="crm-card p-3.5 sm:p-5 hover:border-amber-300 hover:-translate-y-0.5 transition-all cursor-pointer relative overflow-hidden group"
@@ -231,36 +330,36 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
           <div className="absolute top-0 left-0 right-0 h-1 bg-amber-500"></div>
         </div>
 
-        {/* 3. Invoice Sent */}
+        {/* 6. Invoice Sent (Leads with Invoices Sent) */}
         <div
-          onClick={() => onNavigate('orders', 'invoice_pending')}
+          onClick={() => onNavigate('leads', 'invoice_sent')}
           className="crm-card p-3.5 sm:p-5 hover:border-teal-300 hover:-translate-y-0.5 transition-all cursor-pointer relative overflow-hidden group"
         >
           <div className="flex items-center justify-between gap-2">
-            <span className="text-[10px] sm:text-xs font-bold uppercase tracking-wider text-slate-400">Invoice Send</span>
+            <span className="text-[10px] sm:text-xs font-bold uppercase tracking-wider text-slate-400">Invoice Sent</span>
             <div className="w-8 h-8 sm:w-10 sm:h-10 rounded-xl bg-sky-50 text-sky-700 flex items-center justify-center group-hover:scale-110 transition-transform shrink-0">
               <FileText className="w-4 h-4 sm:w-5 sm:h-5" />
             </div>
           </div>
           <div className="mt-3 sm:mt-4 flex items-baseline gap-2 flex-wrap">
             <span className="text-2xl sm:text-3xl font-extrabold text-slate-900">
-              {loading ? '...' : metrics.invoicesSent}
+              {loading ? '...' : metrics.leadInvoicesSent ?? 0}
             </span>
             <span className="text-xs font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800">
-              Sent
+              Leads
             </span>
             <span className="text-xs font-bold px-2 py-0.5 rounded-full bg-slate-100 text-slate-600">
-              {loading ? '...' : metrics.invoicesPending} not sent
+              {loading ? '...' : metrics.invoicesSent} order inv
             </span>
           </div>
           <div className="mt-3 flex items-center text-xs text-slate-500 font-medium">
-            <span>View pending invoices</span>
+            <span>Leads with invoice sent</span>
             <ChevronRight className="w-3.5 h-3.5 ml-auto text-slate-400 group-hover:translate-x-1 transition-transform" />
           </div>
           <div className="absolute top-0 left-0 right-0 h-1 bg-sky-500"></div>
         </div>
 
-        {/* 4. Due Payment */}
+        {/* 7. Due Payment */}
         <div
           onClick={() => onNavigate('orders', 'due_payment')}
           className="crm-card p-3.5 sm:p-5 hover:border-rose-300 hover:-translate-y-0.5 transition-all cursor-pointer relative overflow-hidden group"
@@ -276,7 +375,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
               {loading ? '...' : metrics.duePayments}
             </span>
             <span className="text-xs text-rose-700 font-bold font-mono">
-              ₹{(metrics.duePaymentAmount || 0).toLocaleString()}
+              ${(metrics.duePaymentAmount || 0).toLocaleString()}
             </span>
           </div>
           <div className="mt-3 flex items-center text-xs text-slate-500 font-medium">
@@ -286,7 +385,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
           <div className="absolute top-0 left-0 right-0 h-1 bg-rose-500"></div>
         </div>
 
-        {/* 5. Total Orders */}
+        {/* 8. Total Orders */}
         <div
           onClick={() => onNavigate('orders')}
           className="crm-card p-3.5 sm:p-5 hover:border-emerald-300 hover:-translate-y-0.5 transition-all cursor-pointer relative overflow-hidden group"
@@ -302,7 +401,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
               {loading ? '...' : metrics.totalOrders}
             </span>
             <span className="text-xs text-emerald-700 font-bold font-mono">
-              ₹{(metrics.totalRevenue || 0).toLocaleString()} Rev
+              ${(metrics.totalRevenue || 0).toLocaleString()} Rev
             </span>
           </div>
           <div className="mt-3 flex items-center text-xs text-slate-500 font-medium">
@@ -347,7 +446,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
                       {stage.name}
                     </span>
                     <div className="flex items-center gap-3">
-                      <span className="text-slate-500 font-medium font-mono">₹{(stage.deal_value || 0).toLocaleString()}</span>
+                      <span className="text-slate-500 font-medium font-mono">${(stage.deal_value || 0).toLocaleString()}</span>
                       <span className="bg-emerald-50 text-emerald-800 border border-emerald-200 px-2 py-0.5 rounded-full font-mono text-[11px]">
                         {count} leads
                       </span>
@@ -459,7 +558,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
                 <div className="flex items-center gap-4 text-slate-600">
                   <span>{src.total} leads</span>
                   <span className="text-emerald-700 font-bold">{src.converted_count} converted</span>
-                  <span className="font-mono text-slate-700">₹{(src.total_deal_value || 0).toLocaleString()}</span>
+                  <span className="font-mono text-slate-700">${(src.total_deal_value || 0).toLocaleString()}</span>
                 </div>
               </div>
             ))}
@@ -493,7 +592,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
                 </div>
                 <div className="text-right">
                   <div className="text-xs font-bold text-emerald-700">{agt.converted_leads} converted</div>
-                  <div className="text-[11px] font-mono text-slate-500">₹{(agt.total_deal_value || 0).toLocaleString()}</div>
+                  <div className="text-[11px] font-mono text-slate-500">${(agt.total_deal_value || 0).toLocaleString()}</div>
                 </div>
               </div>
             ))}
@@ -541,7 +640,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
                     <div className="text-[11px] text-slate-400 font-mono">{ord.customer_phone}</div>
                   </td>
                   <td className="py-3 px-3 truncate max-w-[180px]">{ord.product_name}</td>
-                  <td className="py-3 px-3 font-bold font-mono">₹{Number(ord.order_amount).toLocaleString()}</td>
+                  <td className="py-3 px-3 font-bold font-mono">${Number(ord.order_amount).toLocaleString()}</td>
                   <td className="py-3 px-3">
                     <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200">
                       {ord.order_status}

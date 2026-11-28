@@ -10,6 +10,7 @@ import { Customers } from './pages/Customers';
 import { Orders } from './pages/Orders';
 import { GlobalSearch } from './pages/GlobalSearch';
 import { UsersPage } from './pages/Users';
+import { EmployeeMonitoring } from './pages/EmployeeMonitoring';
 import { Login } from './pages/Login';
 
 const MainLayout: React.FC = () => {
@@ -27,14 +28,13 @@ const MainLayout: React.FC = () => {
   const [selectedLeadId, setSelectedLeadId] = useState<string | undefined>(undefined);
   const [selectedCustomerIdForOrder, setSelectedCustomerIdForOrder] = useState<string | undefined>(undefined);
   const [ordersFilter, setOrdersFilter] = useState<string | undefined>(undefined);
+  const [leadsFilter, setLeadsFilter] = useState<'all' | 'active' | 'converted' | 'lost' | 'new' | 'hot' | 'invoice_sent' | undefined>(undefined);
+  const [employeesFilter, setEmployeesFilter] = useState<'calls' | undefined>(undefined);
   const [followupsTab, setFollowupsTab] = useState<'today' | 'upcoming' | 'overdue' | 'completed' | undefined>(undefined);
 
   // Modal triggers
   const [openLeadModalTrigger, setOpenLeadModalTrigger] = useState(0);
 
-  // Must run before any early return (Rules of Hooks)
-  useEffect(() => {
-    if (!user) return;
     const permittedTabs = [
       hasPermission('view_analytics') && 'dashboard',
       hasPermission('view_leads') && 'leads',
@@ -43,9 +43,13 @@ const MainLayout: React.FC = () => {
       hasPermission('view_customers') && 'customers',
       hasPermission('view_orders') && 'orders',
       'search',
+      'employees',
       (hasPermission('manage_roles') || hasPermission('manage_users')) && 'users'
     ].filter(Boolean) as string[];
 
+  // Must run before any early return (Rules of Hooks)
+  useEffect(() => {
+    if (!user) return;
     if (!permittedTabs.includes(currentTab) && permittedTabs[0]) {
       setCurrentTab(permittedTabs[0]);
     }
@@ -73,6 +77,16 @@ const MainLayout: React.FC = () => {
   };
 
   const handleSetCurrentTab = (tab: string) => {
+    if (tab === 'leads') {
+      setSelectedLeadId(undefined);
+      setLeadsFilter(undefined);
+    }
+    if (tab === 'employees') {
+      setEmployeesFilter(undefined);
+    }
+    if (tab === 'customers') {
+      setSelectedCustomerId(undefined);
+    }
     if (tab === 'orders') {
       setOrdersFilter(undefined);
       setSelectedOrderId(undefined);
@@ -100,6 +114,17 @@ const MainLayout: React.FC = () => {
       if (param === 'today' || param === 'upcoming' || param === 'overdue' || param === 'completed') {
         setFollowupsTab(param);
       }
+    }
+    if (tab === 'leads') {
+      if (param === 'new' || param === 'hot' || param === 'invoice_sent' || param === 'active' || param === 'converted' || param === 'lost') {
+        setLeadsFilter(param);
+      } else {
+        setLeadsFilter('all');
+      }
+      setSelectedLeadId(undefined);
+    }
+    if (tab === 'employees') {
+      setEmployeesFilter(param === 'calls' ? 'calls' : undefined);
     }
     if (tab === 'customers' && param) {
       setSelectedCustomerId(param);
@@ -149,8 +174,8 @@ const MainLayout: React.FC = () => {
 
         {/* Dynamic Page Views */}
         <main className="flex-1 overflow-y-auto overflow-x-hidden overscroll-y-contain">
-          {currentTab === 'dashboard' && <Dashboard onNavigate={handleNavigate} />}
-          {currentTab === 'leads' && (
+          {currentTab === 'dashboard' && permittedTabs.includes('dashboard') && <Dashboard onNavigate={handleNavigate} />}
+          {currentTab === 'leads' && permittedTabs.includes('leads') && (
             <Leads
               onOpenCustomer={(cId) => {
                 setSelectedCustomerId(cId);
@@ -158,9 +183,11 @@ const MainLayout: React.FC = () => {
               }}
               openCreateModalTrigger={openLeadModalTrigger}
               initialLeadId={selectedLeadId}
+              initialFilter={leadsFilter}
+              onClearInitialLead={() => setSelectedLeadId(undefined)}
             />
           )}
-          {currentTab === 'pipeline' && (
+          {currentTab === 'pipeline' && permittedTabs.includes('pipeline') && (
             <Pipeline
               onOpenCustomer={(cId) => {
                 setSelectedCustomerId(cId);
@@ -168,8 +195,8 @@ const MainLayout: React.FC = () => {
               }}
             />
           )}
-          {currentTab === 'followups' && <FollowUps initialTab={followupsTab} />}
-          {currentTab === 'customers' && (
+          {currentTab === 'followups' && permittedTabs.includes('followups') && <FollowUps initialTab={followupsTab} />}
+          {currentTab === 'customers' && permittedTabs.includes('customers') && (
             <Customers
               initialCustomerId={selectedCustomerId}
               onSelectCustomer={(cId) => {
@@ -185,7 +212,7 @@ const MainLayout: React.FC = () => {
               }}
             />
           )}
-          {currentTab === 'orders' && (
+          {currentTab === 'orders' && permittedTabs.includes('orders') && (
             <Orders
               initialOrderId={selectedOrderId}
               preselectedCustomerId={selectedCustomerIdForOrder}
@@ -209,6 +236,7 @@ const MainLayout: React.FC = () => {
               }}
             />
           )}
+          {currentTab === 'employees' && <EmployeeMonitoring initialFilter={employeesFilter} />}
           {currentTab === 'users' &&
             (hasPermission('manage_roles') || hasPermission('manage_users')) && <UsersPage />}
         </main>

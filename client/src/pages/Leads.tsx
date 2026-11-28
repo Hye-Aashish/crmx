@@ -14,7 +14,8 @@ import {
   Pencil,
   Loader2,
   Trash2,
-  FileSpreadsheet
+  FileSpreadsheet,
+  Calendar
 } from 'lucide-react';
 import { api } from '../services/api';
 import { Lead, FunnelStage, LeadSource, User, LeadTag } from '../types';
@@ -26,12 +27,18 @@ interface LeadsProps {
   onOpenCustomer: (customerId: string) => void;
   openCreateModalTrigger?: number;
   initialLeadId?: string;
+  initialFilter?: 'all' | 'active' | 'converted' | 'lost' | 'new' | 'hot' | 'invoice_sent';
+  onClearInitialLead?: () => void;
 }
 
-export const Leads: React.FC<LeadsProps> = ({ onOpenCustomer, openCreateModalTrigger, initialLeadId }) => {
+export const Leads: React.FC<LeadsProps> = ({ onOpenCustomer, openCreateModalTrigger, initialLeadId, initialFilter, onClearInitialLead }) => {
   const { user, hasPermission } = useAuth();
   const canBulk = hasPermission('bulk_actions');
   const canDeleteLead = hasPermission('delete_leads');
+  const canCreateLead = hasPermission('create_leads');
+  const canEditLead = hasPermission('edit_leads');
+  const canConvertLead = hasPermission('convert_leads');
+  const canViewAllLeads = user?.role === 'admin';
   const [leads, setLeads] = useState<Lead[]>([]);
   const [stages, setStages] = useState<FunnelStage[]>([]);
   const [sources, setSources] = useState<LeadSource[]>([]);
@@ -46,9 +53,42 @@ export const Leads: React.FC<LeadsProps> = ({ onOpenCustomer, openCreateModalTri
   const [stageFilter, setStageFilter] = useState('');
   const [sourceFilter, setSourceFilter] = useState('');
   const [agentFilter, setAgentFilter] = useState('');
+  const [createdByFilter, setCreatedByFilter] = useState('');
   const [priorityFilter, setPriorityFilter] = useState('');
   const [tagFilter, setTagFilter] = useState('');
-  const [statusFilter, setStatusFilter] = useState('all'); // all, active, converted, lost
+  const [statusFilter, setStatusFilter] = useState<string>(initialFilter || 'all');
+  const [dateRange, setDateRange] = useState<string>('all');
+  const [customFrom, setCustomFrom] = useState<string>('');
+  const [customTo, setCustomTo] = useState<string>('');
+  const [appliedFrom, setAppliedFrom] = useState<string>('');
+  const [appliedTo, setAppliedTo] = useState<string>('');
+
+  const todayISO = () => new Date().toISOString().split('T')[0];
+
+  const handleSelectRange = (id: string) => {
+    setDateRange(id);
+    if (id !== 'custom') {
+      setAppliedFrom('');
+      setAppliedTo('');
+    }
+  };
+
+  const handleApplyCustom = () => {
+    if (!customFrom || !customTo) return;
+    const from = customFrom <= customTo ? customFrom : customTo;
+    const to = customFrom <= customTo ? customTo : customFrom;
+    setCustomFrom(from);
+    setCustomTo(to);
+    setAppliedFrom(from);
+    setAppliedTo(to);
+    setDateRange('custom');
+  };
+
+  useEffect(() => {
+    if (initialFilter) {
+      setStatusFilter(initialFilter);
+    }
+  }, [initialFilter]);
 
   // Selection for bulk actions
   const [selectedLeadIds, setSelectedLeadIds] = useState<string[]>([]);
@@ -121,16 +161,28 @@ export const Leads: React.FC<LeadsProps> = ({ onOpenCustomer, openCreateModalTri
     setLoading(true);
     setLoadError('');
     try {
+      const dateParams: Record<string, string> = {};
+      if (dateRange === 'custom') {
+        if (appliedFrom && appliedTo) {
+          dateParams.from_date = appliedFrom;
+          dateParams.to_date = appliedTo;
+        }
+      } else if (dateRange && dateRange !== 'all') {
+        dateParams.range = dateRange;
+      }
+
       const [leadsRes, stagesRes, sourcesRes, usersRes, tagsRes] = await Promise.all([
         api.getLeads({
           search: search || undefined,
           stage_id: stageFilter || undefined,
           source: sourceFilter || undefined,
           agent_id: agentFilter || undefined,
+          created_by: canViewAllLeads && createdByFilter ? createdByFilter : undefined,
           priority: priorityFilter || undefined,
           tag_id: tagFilter || undefined,
           status: statusFilter !== 'all' ? statusFilter : undefined,
-          limit: 200
+          ...dateParams,
+          limit: 1000
         }),
         api.getFunnelStages(),
         api.getSources(),
@@ -153,8 +205,11 @@ export const Leads: React.FC<LeadsProps> = ({ onOpenCustomer, openCreateModalTri
   };
 
   useEffect(() => {
+    if (dateRange === 'custom' && (!appliedFrom || !appliedTo)) {
+      return;
+    }
     loadData();
-  }, [search, stageFilter, sourceFilter, agentFilter, priorityFilter, tagFilter, statusFilter]);
+  }, [search, stageFilter, sourceFilter, agentFilter, createdByFilter, priorityFilter, tagFilter, statusFilter, dateRange, appliedFrom, appliedTo]);
 
   useEffect(() => {
     if (openCreateModalTrigger && openCreateModalTrigger > 0) {
@@ -383,6 +438,7 @@ export const Leads: React.FC<LeadsProps> = ({ onOpenCustomer, openCreateModalTri
     setShowDetailDrawer(false);
     setSelectedLead(null);
     setLeadDetails(null);
+    onClearInitialLead?.();
   };
 
   const handleQuickActionSubmit = async (e: React.FormEvent) => {
@@ -446,40 +502,117 @@ export const Leads: React.FC<LeadsProps> = ({ onOpenCustomer, openCreateModalTri
 
   return (
     <div className="page-wrap">
-      {/* Page Header */}
-      <div className="page-header">
-        <div>
-          <h1 className="page-title">
-            <span className="title-icon">
-              <Users2 className="w-5 h-5" />
-            </span>
-            <span className="leading-tight">Lead Management System</span>
-          </h1>
-          <p className="page-subtitle sm:ml-[3.25rem]">
-            Track inquiries, manage agents, and convert leads to customers.
-          </p>
+      {/* Page Header & Date Range Filter */}
+      <div className="space-y-3">
+        <div className="page-header">
+          <div>
+            <h1 className="page-title">
+              <span className="title-icon">
+                <Users2 className="w-5 h-5" />
+              </span>
+              <span className="leading-tight">Lead Management System</span>
+            </h1>
+            <p className="page-subtitle sm:ml-[3.25rem]">
+              Track inquiries, manage agents, and convert leads to customers.
+            </p>
+          </div>
+
+          <div className="flex flex-col lg:flex-row lg:items-center gap-2.5 self-stretch sm:self-auto">
+            {/* Date Filter Pills */}
+            <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-white/95 backdrop-blur-sm border border-emerald-900/10 rounded-2xl shadow-[0_8px_24px_rgba(16,185,129,0.06)] w-fit max-w-full shrink-0">
+              {[
+                { id: 'today', label: 'Today' },
+                { id: '7d', label: 'Last 7 Days' },
+                { id: '30d', label: 'This Month' },
+                { id: 'last_month', label: 'Last Month' },
+                { id: 'all', label: 'All Time' },
+                { id: 'custom', label: 'Custom' }
+              ].map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => handleSelectRange(item.id)}
+                  className={`px-2.5 sm:px-3 py-1.5 rounded-xl text-[11px] sm:text-xs font-semibold whitespace-nowrap transition-all ${
+                    dateRange === item.id
+                      ? 'bg-emerald-600 text-white shadow-md shadow-emerald-600/25'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+                  }`}
+                >
+                  {item.id === 'custom' ? (
+                    <span className="inline-flex items-center gap-1">
+                      <Calendar className="w-3 h-3" />
+                      {item.label}
+                    </span>
+                  ) : (
+                    item.label
+                  )}
+                </button>
+              ))}
+            </div>
+
+            {canCreateLead && (
+              <div className="flex items-center gap-2 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => setShowImportModal(true)}
+                  className="px-3.5 py-2.5 bg-white hover:bg-emerald-50 text-emerald-800 border border-emerald-200/90 rounded-xl font-bold shadow-xs transition-all flex items-center justify-center gap-2 text-xs sm:text-sm cursor-pointer flex-1 sm:flex-none active:scale-95"
+                  title="Import leads from Excel spreadsheet (.xls / .xlsx / .csv)"
+                >
+                  <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
+                  <span>Import .XLS</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setShowCreateModal(true)}
+                  className="btn-primary flex-1 sm:flex-none"
+                >
+                  <Plus className="w-4 h-4" />
+                  Add New Lead
+                </button>
+              </div>
+            )}
+          </div>
         </div>
 
-        <div className="flex items-center gap-2 self-stretch sm:self-auto flex-wrap">
-          <button
-            type="button"
-            onClick={() => setShowImportModal(true)}
-            className="px-3.5 py-2.5 bg-white hover:bg-emerald-50 text-emerald-800 border border-emerald-200/90 rounded-xl font-bold shadow-xs transition-all flex items-center justify-center gap-2 text-xs sm:text-sm cursor-pointer flex-1 sm:flex-none active:scale-95"
-            title="Import leads from Excel spreadsheet (.xls / .xlsx / .csv)"
-          >
-            <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
-            <span>Import .XLS</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setShowCreateModal(true)}
-            className="btn-primary flex-1 sm:flex-none"
-          >
-            <Plus className="w-4 h-4" />
-            Add New Lead
-          </button>
-        </div>
+        {dateRange === 'custom' && (
+          <div className="flex flex-col sm:flex-row sm:items-end gap-2 p-3 bg-white border border-emerald-200 rounded-xl shadow-xs">
+            <div className="flex-1 min-w-0">
+              <label className="block text-[11px] font-bold text-slate-500 mb-1">From Date</label>
+              <input
+                type="date"
+                value={customFrom}
+                max={customTo || todayISO()}
+                onChange={(e) => setCustomFrom(e.target.value)}
+                className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-medium text-slate-800 focus:outline-none focus:border-emerald-600"
+              />
+            </div>
+            <div className="flex-1 min-w-0">
+              <label className="block text-[11px] font-bold text-slate-500 mb-1">To Date</label>
+              <input
+                type="date"
+                value={customTo}
+                min={customFrom}
+                max={todayISO()}
+                onChange={(e) => setCustomTo(e.target.value)}
+                className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-medium text-slate-800 focus:outline-none focus:border-emerald-600"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={handleApplyCustom}
+              disabled={!customFrom || !customTo}
+              className="w-full sm:w-auto px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-bold rounded-lg transition-colors"
+            >
+              Apply Range
+            </button>
+            {appliedFrom && appliedTo && (
+              <p className="text-[11px] text-emerald-700 font-semibold sm:pb-2 sm:whitespace-nowrap">
+                {appliedFrom} → {appliedTo}
+              </p>
+            )}
+          </div>
+        )}
       </div>
 
       {loadError && (
@@ -493,9 +626,9 @@ export const Leads: React.FC<LeadsProps> = ({ onOpenCustomer, openCreateModalTri
 
       {/* Filter & Search Bar */}
       <div className="filter-bar space-y-3">
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
           {/* Search box */}
-          <div className="lg:col-span-2 relative">
+          <div className="sm:col-span-2 relative">
             <Search className="w-4 h-4 absolute left-3 top-3 text-slate-400" />
             <input
               type="text"
@@ -505,6 +638,39 @@ export const Leads: React.FC<LeadsProps> = ({ onOpenCustomer, openCreateModalTri
               className="w-full pl-9 pr-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
             />
           </div>
+
+          {/* Added By Employee Filter (Admin / View All Leads) */}
+          {canViewAllLeads && (
+            <select
+              value={createdByFilter}
+              onChange={(e) => setCreatedByFilter(e.target.value)}
+              className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium text-slate-700 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+            >
+              <option value="">Added By: All Employees</option>
+              <option value="web_form">Public Web Form</option>
+              {users.map((u) => (
+                <option key={u.id} value={u.id}>
+                  Added By: {u.name} ({u.role})
+                </option>
+              ))}
+            </select>
+          )}
+
+          {/* Assigned Agent Filter (Admin only) */}
+          {canViewAllLeads && (
+            <select
+              value={agentFilter}
+              onChange={(e) => setAgentFilter(e.target.value)}
+              className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium text-slate-700 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+            >
+              <option value="">All Assigned Agents</option>
+              {users.map((u) => (
+                <option key={u.id} value={u.id}>
+                  Assigned: {u.name} ({u.role})
+                </option>
+              ))}
+            </select>
+          )}
 
           {/* Stage Filter */}
           <select
@@ -534,20 +700,6 @@ export const Leads: React.FC<LeadsProps> = ({ onOpenCustomer, openCreateModalTri
             ))}
           </select>
 
-          {/* Agent Filter */}
-          <select
-            value={agentFilter}
-            onChange={(e) => setAgentFilter(e.target.value)}
-            className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium text-slate-700 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
-          >
-            <option value="">All Assigned Agents</option>
-            {users.map((u) => (
-              <option key={u.id} value={u.id}>
-                {u.name} ({u.role})
-              </option>
-            ))}
-          </select>
-
           {/* Status Filter */}
           <select
             value={statusFilter}
@@ -555,6 +707,9 @@ export const Leads: React.FC<LeadsProps> = ({ onOpenCustomer, openCreateModalTri
             className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium text-slate-700 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
           >
             <option value="all">All Statuses</option>
+            <option value="new">New Leads Only</option>
+            <option value="hot">Hot Leads Only</option>
+            <option value="invoice_sent">Invoice Sent Leads</option>
             <option value="active">Active Only</option>
             <option value="converted">Converted Only</option>
             <option value="lost">Lost Only</option>
@@ -582,28 +737,30 @@ export const Leads: React.FC<LeadsProps> = ({ onOpenCustomer, openCreateModalTri
               {selectedLeadIds.length} lead(s) selected:
             </span>
 
-            {/* Bulk Assign */}
-            <div className="flex items-center gap-2">
-              <select
-                value={bulkAgentId}
-                onChange={(e) => setBulkAgentId(e.target.value)}
-                className="px-2.5 py-1.5 bg-white border border-emerald-200 rounded-lg text-xs font-medium text-slate-700"
-              >
-                <option value="">Assign To Agent...</option>
-                {users.map((u) => (
-                  <option key={u.id} value={u.id}>
-                    {u.name}
-                  </option>
-                ))}
-              </select>
-              <button
-                onClick={handleBulkAssign}
-                disabled={!bulkAgentId}
-                className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-lg text-xs font-bold transition-all"
-              >
-                Reassign
-              </button>
-            </div>
+            {/* Bulk Assign (Admin only) */}
+            {canViewAllLeads && (
+              <div className="flex items-center gap-2">
+                <select
+                  value={bulkAgentId}
+                  onChange={(e) => setBulkAgentId(e.target.value)}
+                  className="px-2.5 py-1.5 bg-white border border-emerald-200 rounded-lg text-xs font-medium text-slate-700"
+                >
+                  <option value="">Assign To Agent...</option>
+                  {users.map((u) => (
+                    <option key={u.id} value={u.id}>
+                      {u.name}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  onClick={handleBulkAssign}
+                  disabled={!bulkAgentId}
+                  className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-lg text-xs font-bold transition-all"
+                >
+                  Reassign
+                </button>
+              </div>
+            )}
 
             {/* Bulk Stage */}
             <div className="flex items-center gap-2">
@@ -651,6 +808,7 @@ export const Leads: React.FC<LeadsProps> = ({ onOpenCustomer, openCreateModalTri
                 <th className="py-3 px-3 whitespace-nowrap">Contact</th>
                 <th className="py-3 px-3 whitespace-nowrap">Source</th>
                 <th className="py-3 px-3 whitespace-nowrap">Funnel Stage</th>
+                <th className="py-3 px-3 whitespace-nowrap">Added By</th>
                 <th className="py-3 px-3 whitespace-nowrap">Assigned Agent</th>
                 <th className="py-3 px-3 whitespace-nowrap">Priority</th>
                 <th className="py-3 px-3 whitespace-nowrap">Deal Value</th>
@@ -661,13 +819,13 @@ export const Leads: React.FC<LeadsProps> = ({ onOpenCustomer, openCreateModalTri
             <tbody className="divide-y divide-slate-100 font-medium text-slate-700">
               {loading ? (
                 <tr>
-                  <td colSpan={12} className="py-10 text-center text-slate-400">
+                  <td colSpan={13} className="py-10 text-center text-slate-400">
                     Loading database records...
                   </td>
                 </tr>
               ) : leads.length === 0 ? (
                 <tr>
-                  <td colSpan={12} className="py-10 text-center text-slate-400">
+                  <td colSpan={13} className="py-10 text-center text-slate-400">
                     No leads found matching your criteria.
                   </td>
                 </tr>
@@ -731,6 +889,15 @@ export const Leads: React.FC<LeadsProps> = ({ onOpenCustomer, openCreateModalTri
                         </span>
                       </td>
                       <td className="py-3 px-3 whitespace-nowrap">
+                        <div className="text-slate-800 font-semibold">
+                          {lead.created_by_name || 'System'}
+                        </div>
+                        <div className="text-[10px] text-slate-400">
+                          {lead.created_by_role ? `${lead.created_by_role} • ` : ''}
+                          {lead.created_at ? new Date(lead.created_at).toLocaleDateString() : ''}
+                        </div>
+                      </td>
+                      <td className="py-3 px-3 whitespace-nowrap">
                         <span className="text-slate-800 font-medium">
                           {lead.assigned_agent_name || 'Unassigned'}
                         </span>
@@ -749,7 +916,7 @@ export const Leads: React.FC<LeadsProps> = ({ onOpenCustomer, openCreateModalTri
                         </span>
                       </td>
                       <td className="py-3 px-3 font-mono font-bold text-slate-900 whitespace-nowrap">
-                        ₹{(lead.estimated_deal_value || 0).toLocaleString()}
+                        ${(lead.estimated_deal_value || 0).toLocaleString()}
                       </td>
                       <td className="py-3 px-3 whitespace-nowrap">
                         {lead.next_followup_at ? (
@@ -772,17 +939,19 @@ export const Leads: React.FC<LeadsProps> = ({ onOpenCustomer, openCreateModalTri
                       </td>
                       <td className="py-3 px-3 text-right" onClick={(e) => e.stopPropagation()}>
                         <div className="flex items-center justify-end gap-1.5">
-                          <button
-                            onClick={() => {
-                              setSelectedLead(lead);
-                              syncEditForm(lead);
-                              setShowQuickActionModal(true);
-                            }}
-                            title="Quick Call / Activity Log"
-                            className="p-1.5 rounded-lg bg-slate-100 hover:bg-emerald-50 hover:text-emerald-600 text-slate-600 transition-colors"
-                          >
-                            <PhoneCall className="w-3.5 h-3.5" />
-                          </button>
+                          {canEditLead && (
+                            <button
+                              onClick={() => {
+                                setSelectedLead(lead);
+                                syncEditForm(lead);
+                                setShowQuickActionModal(true);
+                              }}
+                              title="Quick Call / Activity Log"
+                              className="p-1.5 rounded-lg bg-slate-100 hover:bg-emerald-50 hover:text-emerald-600 text-slate-600 transition-colors"
+                            >
+                              <PhoneCall className="w-3.5 h-3.5" />
+                            </button>
+                          )}
 
                           {lead.is_converted ? (
                             <button
@@ -792,13 +961,20 @@ export const Leads: React.FC<LeadsProps> = ({ onOpenCustomer, openCreateModalTri
                               <CheckCircle className="w-3.5 h-3.5" />
                               Customer
                             </button>
-                          ) : (
+                          ) : canConvertLead ? (
                             <button
                               onClick={() => handleConvertToCustomer(lead)}
                               className="px-2.5 py-1 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white rounded-lg text-xs font-bold shadow-sm shadow-emerald-500/20 transition-all flex items-center gap-1"
                             >
                               <UserCheck className="w-3.5 h-3.5" />
                               Convert
+                            </button>
+                          ) : (
+                            <button
+                              onClick={() => handleOpenLeadDetails(lead)}
+                              className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-semibold transition-all"
+                            >
+                              View
                             </button>
                           )}
                         </div>
@@ -898,21 +1074,23 @@ export const Leads: React.FC<LeadsProps> = ({ onOpenCustomer, openCreateModalTri
                     ))}
                   </select>
                 </div>
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">Assigned Agent</label>
-                  <select
-                    value={newLead.assigned_agent_id}
-                    onChange={(e) => setNewLead({ ...newLead, assigned_agent_id: e.target.value })}
-                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs"
-                  >
-                    <option value="">Unassigned</option>
-                    {users.map((u) => (
-                      <option key={u.id} value={u.id}>
-                        {u.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+                {canViewAllLeads && (
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">Assigned Agent</label>
+                    <select
+                      value={newLead.assigned_agent_id}
+                      onChange={(e) => setNewLead({ ...newLead, assigned_agent_id: e.target.value })}
+                      className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs"
+                    >
+                      <option value="">Unassigned</option>
+                      {users.map((u) => (
+                        <option key={u.id} value={u.id}>
+                          {u.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">Priority</label>
                   <select
@@ -930,7 +1108,7 @@ export const Leads: React.FC<LeadsProps> = ({ onOpenCustomer, openCreateModalTri
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">Estimated Deal Value (₹)</label>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Estimated Deal Value ($)</label>
                   <input
                     type="number"
                     value={newLead.estimated_deal_value}
@@ -1087,62 +1265,64 @@ export const Leads: React.FC<LeadsProps> = ({ onOpenCustomer, openCreateModalTri
       {showDetailDrawer && selectedLead && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex justify-end" onClick={handleCloseDetails}>
           <div
-            className="bg-white w-full max-w-2xl h-full shadow-2xl p-4 sm:p-6 overflow-y-auto animate-fade-in flex flex-col"
+            className="bg-white w-full max-w-2xl h-full shadow-2xl overflow-hidden animate-fade-in flex flex-col"
             onClick={(e) => e.stopPropagation()}
           >
             {loadingLeadDetails && !leadDetails ? (
-              <div className="flex-1 flex items-center justify-center text-slate-400 text-xs gap-2">
+              <div className="flex-1 flex items-center justify-center text-slate-400 text-xs gap-2 p-6">
                 <Loader2 className="w-5 h-5 animate-spin text-emerald-600" />
                 Loading lead details...
               </div>
             ) : (
               <>
-                <div className="space-y-5 flex-1">
-                  {/* Header */}
-                  <div className="flex items-start justify-between gap-3 pb-4 border-b border-slate-100">
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-mono text-xs font-bold text-emerald-600 bg-emerald-50 px-2.5 py-0.5 rounded border border-emerald-200">
-                          {selectedLead.lead_code}
-                        </span>
-                        <span
-                          className="text-xs font-semibold px-2.5 py-0.5 rounded text-white"
-                          style={{ backgroundColor: selectedLead.stage_color || '#3b82f6' }}
-                        >
-                          {selectedLead.stage_name}
-                        </span>
-                        <span
-                          className={`text-[10px] font-bold px-2 py-0.5 rounded uppercase ${
-                            selectedLead.priority === 'Urgent'
-                              ? 'bg-red-100 text-red-700'
-                              : selectedLead.priority === 'High'
-                              ? 'bg-amber-100 text-amber-700'
-                              : 'bg-slate-100 text-slate-600'
-                          }`}
-                        >
-                          {selectedLead.priority}
-                        </span>
-                      </div>
-                      <h2 className="text-xl font-extrabold text-slate-900 mt-1.5 truncate">
-                        {selectedLead.customer_name}
-                      </h2>
-                      <p className="text-[11px] text-slate-500 mt-0.5">
-                        Agent: {selectedLead.assigned_agent_name || 'Unassigned'} • Deal ₹
-                        {Number(selectedLead.estimated_deal_value || 0).toLocaleString()}
-                      </p>
-                      {(selectedLead.tags?.length || 0) > 0 && (
-                        <div className="mt-2">
-                          <TagChips tags={selectedLead.tags} max={6} />
-                        </div>
-                      )}
+                {/* Fixed Header */}
+                <div className="shrink-0 px-4 py-4 sm:px-6 sm:py-5 border-b border-slate-100 bg-white flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono text-xs font-bold text-emerald-600 bg-emerald-50 px-2.5 py-0.5 rounded border border-emerald-200">
+                        {selectedLead.lead_code}
+                      </span>
+                      <span
+                        className="text-xs font-semibold px-2.5 py-0.5 rounded text-white"
+                        style={{ backgroundColor: selectedLead.stage_color || '#3b82f6' }}
+                      >
+                        {selectedLead.stage_name}
+                      </span>
+                      <span
+                        className={`text-[10px] font-bold px-2 py-0.5 rounded uppercase ${
+                          selectedLead.priority === 'Urgent'
+                            ? 'bg-red-100 text-red-700'
+                            : selectedLead.priority === 'High'
+                            ? 'bg-amber-100 text-amber-700'
+                            : 'bg-slate-100 text-slate-600'
+                        }`}
+                      >
+                        {selectedLead.priority}
+                      </span>
                     </div>
-                    <button
-                      onClick={handleCloseDetails}
-                      className="text-slate-400 hover:text-slate-600 p-2 rounded-lg shrink-0"
-                    >
-                      <X className="w-5 h-5" />
-                    </button>
+                    <h2 className="text-xl font-extrabold text-slate-900 mt-1.5 truncate">
+                      {selectedLead.customer_name}
+                    </h2>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      Added by: <strong className="text-slate-700">{selectedLead.created_by_name || 'System'}</strong> • Agent: {selectedLead.assigned_agent_name || 'Unassigned'} • Deal $
+                      {Number(selectedLead.estimated_deal_value || 0).toLocaleString()}
+                    </p>
+                    {(selectedLead.tags?.length || 0) > 0 && (
+                      <div className="mt-2">
+                        <TagChips tags={selectedLead.tags} max={6} />
+                      </div>
+                    )}
                   </div>
+                  <button
+                    onClick={handleCloseDetails}
+                    className="text-slate-400 hover:text-slate-600 p-2 rounded-lg shrink-0"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
+
+                {/* Scrollable Body */}
+                <div className="flex-1 overflow-y-auto px-4 py-4 sm:px-6 sm:py-5 space-y-5">
 
                   {/* Update Lead Details */}
                   <form onSubmit={handleSaveLeadUpdates} className="bg-slate-50 p-4 rounded-2xl border border-slate-100 space-y-3">
@@ -1233,7 +1413,8 @@ export const Leads: React.FC<LeadsProps> = ({ onOpenCustomer, openCreateModalTri
                         <select
                           value={editForm.assigned_agent_id}
                           onChange={(e) => setEditForm({ ...editForm, assigned_agent_id: e.target.value })}
-                          className="w-full px-2.5 py-1.5 bg-white border border-slate-200 rounded-xl"
+                          disabled={!canViewAllLeads || !!selectedLead.is_converted}
+                          className="w-full px-2.5 py-1.5 bg-white border border-slate-200 rounded-xl disabled:bg-slate-100 disabled:text-slate-500"
                         >
                           <option value="">Unassigned</option>
                           {users.map((u) => (
@@ -1257,7 +1438,7 @@ export const Leads: React.FC<LeadsProps> = ({ onOpenCustomer, openCreateModalTri
                         </select>
                       </div>
                       <div>
-                        <label className="block font-semibold text-slate-600 mb-1">Deal Value (₹)</label>
+                        <label className="block font-semibold text-slate-600 mb-1">Deal Value ($)</label>
                         <input
                           type="number"
                           min="0"
@@ -1299,30 +1480,34 @@ export const Leads: React.FC<LeadsProps> = ({ onOpenCustomer, openCreateModalTri
                       <TagPicker
                         tags={allTags}
                         selectedIds={editForm.tag_ids}
-                        onChange={handleTagToggleRealtime}
+                        onChange={(nextIds) => {
+                          if (canEditLead) handleTagToggleRealtime(nextIds);
+                        }}
                         onTagsChange={(newTags) => {
                           setAllTags(newTags);
                         }}
                         label=""
-                        allowCreate
+                        allowCreate={canEditLead}
                         isSaving={tagSaving}
                       />
                     </div>
 
-                    <div className="flex justify-end">
-                      <button
-                        type="submit"
-                        disabled={savingLead || !!selectedLead.is_converted}
-                        className="px-4 py-2 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white rounded-xl text-xs font-bold flex items-center gap-1.5"
-                      >
-                        {savingLead ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Pencil className="w-3.5 h-3.5" />}
-                        Save Updates
-                      </button>
-                    </div>
+                    {canEditLead && (
+                      <div className="flex justify-end">
+                        <button
+                          type="submit"
+                          disabled={savingLead || !!selectedLead.is_converted}
+                          className="px-4 py-2 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white rounded-xl text-xs font-bold flex items-center gap-1.5"
+                        >
+                          {savingLead ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Pencil className="w-3.5 h-3.5" />}
+                          Save Updates
+                        </button>
+                      </div>
+                    )}
                   </form>
 
                   {/* Log Conversation */}
-                  {!selectedLead.is_converted && (
+                  {canEditLead && !selectedLead.is_converted && (
                     <div className="bg-emerald-50/50 p-4 rounded-2xl border border-emerald-100/80 space-y-3">
                       <h3 className="text-xs font-bold text-emerald-950 uppercase tracking-wider flex items-center gap-1.5">
                         <PhoneCall className="w-3.5 h-3.5 text-emerald-600" />
@@ -1507,8 +1692,8 @@ export const Leads: React.FC<LeadsProps> = ({ onOpenCustomer, openCreateModalTri
                   </div>
                 </div>
 
-                {/* Bottom Actions */}
-                <div className="pt-4 mt-4 border-t border-slate-100 flex flex-col sm:flex-row items-stretch sm:items-center gap-2 sm:gap-3 sticky bottom-0 bg-white">
+                {/* Fixed Bottom Actions */}
+                <div className="shrink-0 px-4 py-3.5 sm:px-6 sm:py-4 border-t border-slate-100 flex flex-col sm:flex-row items-stretch sm:items-center gap-2 sm:gap-3 bg-white">
                   <button
                     onClick={handleCloseDetails}
                     className="flex-1 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold transition-all"
@@ -1527,13 +1712,15 @@ export const Leads: React.FC<LeadsProps> = ({ onOpenCustomer, openCreateModalTri
                     </button>
                   )}
                   {!selectedLead.is_converted ? (
-                    <button
-                      onClick={() => handleConvertToCustomer(selectedLead)}
-                      className="flex-1 py-2.5 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white rounded-xl text-xs font-bold shadow-md shadow-emerald-500/20 transition-all flex items-center justify-center gap-1.5"
-                    >
-                      <UserCheck className="w-4 h-4" />
-                      Convert to Customer
-                    </button>
+                    canConvertLead && (
+                      <button
+                        onClick={() => handleConvertToCustomer(selectedLead)}
+                        className="flex-1 py-2.5 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white rounded-xl text-xs font-bold shadow-md shadow-emerald-500/20 transition-all flex items-center justify-center gap-1.5"
+                      >
+                        <UserCheck className="w-4 h-4" />
+                        Convert to Customer
+                      </button>
+                    )
                   ) : (
                     <button
                       onClick={() => {

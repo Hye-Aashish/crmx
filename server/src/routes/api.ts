@@ -1,7 +1,8 @@
 import { Router } from 'express';
-import { authenticate, requireRole, requirePermission } from '../middleware/auth';
+import { authenticate, requireRole, requirePermission, requireAnyPermission } from '../middleware/auth';
 import { rateLimit } from '../middleware/rateLimit';
 import * as CRM from '../controllers/crmController';
+import * as EmployeeAnalytics from '../controllers/employeeAnalyticsController';
 
 const router = Router();
 
@@ -28,8 +29,22 @@ router.post('/auth/login', loginLimiter, CRM.login);
 // Protected routes (require Bearer Token)
 router.use(authenticate as any);
 
-// Auth Me
+// Auth Me & Real-time Heartbeat
 router.get('/auth/me', CRM.getMe);
+router.post('/auth/heartbeat', EmployeeAnalytics.heartbeatPresence);
+
+// Employee Activity Tracking, Performance Analytics & Real-Time Stream
+router.get('/activity-stream', EmployeeAnalytics.streamEmployeeActivity);
+router.get('/employees/analytics', EmployeeAnalytics.getEmployeeOverviewAnalytics);
+router.get('/employees/timeline', EmployeeAnalytics.getActivityTimeline);
+router.get('/employees/export', EmployeeAnalytics.getEmployeeExportData);
+router.get('/employees/:id/activity', EmployeeAnalytics.getEmployeeDetail);
+
+// Structured Tasks Management
+router.get('/tasks', EmployeeAnalytics.getTasks);
+router.post('/tasks', EmployeeAnalytics.createTask);
+router.patch('/tasks/:id', EmployeeAnalytics.updateTaskStatus);
+router.delete('/tasks/:id', EmployeeAnalytics.deleteTask);
 
 // MongoDB admin tools (must be authenticated + admin)
 router.get('/mongodb/status', requireRole(['admin']), async (req, res) => {
@@ -55,7 +70,7 @@ router.put('/users/:id/role', requirePermission('manage_users'), CRM.updateUserR
 router.delete('/users/:id', requirePermission('manage_users'), CRM.deleteUser);
 
 // Roles & Permissions Management
-router.get('/roles', requirePermission('manage_roles'), CRM.getRoles);
+router.get('/roles', requireAnyPermission(['manage_roles', 'manage_users']), CRM.getRoles);
 router.get('/permissions', requirePermission('manage_roles'), CRM.getAvailablePermissions);
 router.post('/roles', requirePermission('manage_roles'), CRM.createRole);
 router.put('/roles/:id', requirePermission('manage_roles'), CRM.updateRole);
@@ -66,11 +81,11 @@ router.delete('/roles/:id', requirePermission('manage_roles'), CRM.deleteRole);
 router.get('/sources', CRM.getSources);
 router.post('/sources', requirePermission('manage_roles'), CRM.createSource);
 
-// Lead Tags — authenticated staff can create; catalog edit/delete for managers+
+// Lead Tags — authenticated staff can create; catalog edit/delete for managers+ or role managers
 router.get('/tags', CRM.getTags);
 router.post('/tags', CRM.createTag);
-router.put('/tags/:id', requireRole(['admin', 'manager']), CRM.updateTag);
-router.delete('/tags/:id', requireRole(['admin', 'manager']), CRM.deleteTag);
+router.put('/tags/:id', requireAnyPermission(['manage_roles'], ['admin', 'manager']), CRM.updateTag);
+router.delete('/tags/:id', requireAnyPermission(['manage_roles'], ['admin', 'manager']), CRM.deleteTag);
 
 router.get('/funnel/stages', CRM.getFunnelStages);
 // IMPORTANT: static path before parameterized :id

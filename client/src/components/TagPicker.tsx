@@ -90,8 +90,7 @@ export const TagPicker: React.FC<TagPickerProps> = ({
       </div>
 
       {showCreate && allowCreate && (
-        <form
-          onSubmit={handleCreate}
+        <div
           className="mb-3 p-3 rounded-xl border border-emerald-200 bg-emerald-50/50 space-y-2"
           onClick={(e) => e.stopPropagation()}
         >
@@ -112,6 +111,15 @@ export const TagPicker: React.FC<TagPickerProps> = ({
             type="text"
             value={newName}
             onChange={(e) => setNewName(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                e.stopPropagation();
+                if (!creating && newName.trim()) {
+                  handleCreate(e);
+                }
+              }
+            }}
             placeholder="e.g. Hot Lead, VIP, Follow Tomorrow..."
             className="w-full px-2.5 py-1.5 bg-white border border-emerald-200 rounded-lg text-xs font-medium focus:outline-none focus:border-emerald-600"
             autoFocus
@@ -138,14 +146,15 @@ export const TagPicker: React.FC<TagPickerProps> = ({
           </div>
           {error && <p className="text-[11px] text-red-600 font-semibold">{error}</p>}
           <button
-            type="submit"
+            type="button"
+            onClick={(e) => handleCreate(e)}
             disabled={creating || !newName.trim()}
             className="w-full sm:w-auto px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-lg text-[11px] font-bold inline-flex items-center justify-center gap-1.5"
           >
             {creating ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
             Save Tag & Select
           </button>
-        </form>
+        </div>
       )}
 
       {!tags.length && !showCreate ? (

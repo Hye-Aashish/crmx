@@ -38,6 +38,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     initAuth();
   }, []);
 
+  // Periodic authenticated heartbeat for genuine real-time online presence
+  useEffect(() => {
+    if (!user || !token) return;
+    api.sendHeartbeat('Active session').catch(() => {});
+    const timer = setInterval(() => {
+      api.sendHeartbeat('Active session').catch(() => {});
+    }, 60000);
+    return () => clearInterval(timer);
+  }, [user?.id, token]);
+
   const login = async (email: string, password: string) => {
     const res = await api.login({ email, password });
     localStorage.setItem('crmx_token', res.token);
@@ -52,6 +62,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setToken(null);
     setUser(null);
   };
+
+  useEffect(() => {
+    const onUnauthorized = () => {
+      logout();
+    };
+    window.addEventListener('crmx:unauthorized', onUnauthorized);
+    return () => window.removeEventListener('crmx:unauthorized', onUnauthorized);
+  }, []);
 
   const hasPermission = (permission: string) => {
     if (!user) return false;

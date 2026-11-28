@@ -224,7 +224,7 @@ export const Customers: React.FC<CustomersProps> = ({
                       {cust.total_orders} Orders
                     </td>
                     <td className="py-3 px-3 font-mono font-bold text-emerald-700">
-                      ₹{Number(cust.total_order_value || 0).toLocaleString()}
+                      ${Number(cust.total_order_value || 0).toLocaleString()}
                     </td>
                     <td className="py-3 px-3">
                       {cust.latest_order_status ? (
@@ -324,7 +324,7 @@ export const Customers: React.FC<CustomersProps> = ({
               <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-100">
                 <span className="text-[11px] text-slate-400 font-semibold block uppercase">Lifetime Value</span>
                 <span className="font-mono font-bold text-xs text-emerald-700">
-                  ₹{Number(customerDetail.customer?.total_order_value || 0).toLocaleString()}
+                  ${Number(customerDetail.customer?.total_order_value || 0).toLocaleString()}
                 </span>
               </div>
             </div>
@@ -360,7 +360,7 @@ export const Customers: React.FC<CustomersProps> = ({
 
                         <div className="flex items-center gap-3">
                           <span className="font-mono font-bold text-slate-900">
-                            ₹{Number(ord.order_amount).toLocaleString()}
+                            ${Number(ord.order_amount).toLocaleString()}
                           </span>
                           {onNavigateToOrder && (
                             <button

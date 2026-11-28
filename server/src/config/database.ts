@@ -44,6 +44,7 @@ export const AVAILABLE_PERMISSIONS: PermissionDef[] = [
 
   { id: 'manage_users', name: 'Manage Users', description: 'Add team members and change user credentials', category: 'Administration' },
   { id: 'manage_roles', name: 'Manage Roles & Permissions', description: 'Create custom roles and customize permission matrices', category: 'Administration' },
+  { id: 'view_employee_analytics', name: 'Employee Activity & Performance', description: 'Monitor employee activities, comparison analytics, real-time presence & exports', category: 'Administration' },
   { id: 'manage_forms', name: 'Manage Lead Forms', description: 'Create and configure public lead capture forms and embed codes', category: 'Forms' }
 ];
 
@@ -97,6 +98,17 @@ export function initDatabase() {
     CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
     CREATE INDEX IF NOT EXISTS idx_users_role ON users(role);
   `);
+
+  // Safe column additions on users for employee profile & real-time presence
+  try {
+    const userCols = (db.prepare('PRAGMA table_info(users)').all() as any[]).map((c) => c.name);
+    if (!userCols.includes('department')) db.exec("ALTER TABLE users ADD COLUMN department TEXT DEFAULT 'Sales'");
+    if (!userCols.includes('designation')) db.exec("ALTER TABLE users ADD COLUMN designation TEXT");
+    if (!userCols.includes('last_seen_at')) db.exec("ALTER TABLE users ADD COLUMN last_seen_at DATETIME");
+    if (!userCols.includes('last_login_at')) db.exec("ALTER TABLE users ADD COLUMN last_login_at DATETIME");
+  } catch (err) {
+    console.error('Users table column migration note:', err);
+  }
 
   // Roles table
   db.exec(`
@@ -267,6 +279,44 @@ export function initDatabase() {
     );
 
     CREATE INDEX IF NOT EXISTS idx_lead_activities_lead ON lead_activities(lead_id);
+    CREATE INDEX IF NOT EXISTS idx_lead_activities_user ON lead_activities(user_id);
+    CREATE INDEX IF NOT EXISTS idx_lead_activities_type ON lead_activities(activity_type);
+    CREATE INDEX IF NOT EXISTS idx_lead_activities_created ON lead_activities(created_at);
+  `);
+
+  // Safe column additions on lead_activities (e.g. call duration)
+  try {
+    const actCols = (db.prepare('PRAGMA table_info(lead_activities)').all() as any[]).map((c) => c.name);
+    if (!actCols.includes('duration_seconds')) db.exec("ALTER TABLE lead_activities ADD COLUMN duration_seconds INTEGER");
+  } catch (err) {
+    console.error('Lead activities column migration note:', err);
+  }
+
+  // Dedicated Tasks table (works alongside Follow-ups for structured task tracking)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS tasks (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      description TEXT,
+      priority TEXT DEFAULT 'Medium' CHECK(priority IN ('Low', 'Medium', 'High', 'Urgent')),
+      status TEXT DEFAULT 'pending' CHECK(status IN ('pending', 'in_progress', 'completed', 'cancelled')),
+      due_date DATETIME,
+      assigned_to TEXT NOT NULL,
+      created_by TEXT,
+      lead_id TEXT,
+      customer_id TEXT,
+      completed_at DATETIME,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY(assigned_to) REFERENCES users(id) ON DELETE CASCADE,
+      FOREIGN KEY(lead_id) REFERENCES leads(id) ON DELETE CASCADE,
+      FOREIGN KEY(customer_id) REFERENCES customers(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_tasks_assigned ON tasks(assigned_to);
+    CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
+    CREATE INDEX IF NOT EXISTS idx_tasks_due ON tasks(due_date);
+    CREATE INDEX IF NOT EXISTS idx_tasks_created_by ON tasks(created_by);
   `);
 
   // Follow-ups & Reminders table
@@ -377,130 +427,71 @@ export function initDatabase() {
     }
     if (!existingColumns.includes('invoice_sent')) {
       db.exec("ALTER TABLE orders ADD COLUMN invoice_sent INTEGER DEFAULT 0");
-      // Mark already-paid orders as invoice sent so dashboard has meaningful sample data
       db.exec("UPDATE orders SET invoice_sent = 1 WHERE payment_status = 'Paid'");
     }
-
-    // Update existing orders to English localization
-    db.prepare(`
-      UPDATE orders SET
-        customer_name = 'Robert Miller',
-        customer_phone = '+1 (555) 234-5678',
-        customer_phone_normalized = '5552345678',
-        start_location = 'New York Logistics Center (Warehouse A)',
-        current_location = 'Chicago Distribution Center',
-        end_location = '742 Evergreen Terrace, New York, NY (Customer Address)'
-      WHERE id = 'ord-5001'
-    `).run();
-    db.prepare(`
-      UPDATE orders SET
-        customer_name = 'Robert Miller',
-        customer_phone = '+1 (555) 234-5678',
-        customer_phone_normalized = '5552345678',
-        start_location = 'Austin Tech Logistics Depot',
-        current_location = 'Boston Fulfillment Hub',
-        end_location = 'Suite 400, 100 Broadway, New York, NY (Corporate Office)'
-      WHERE id = 'ord-5002'
-    `).run();
-
-    // Update users to English names and credentials
-    db.prepare(`UPDATE users SET name = 'John Davis (Admin)', phone = '+1 (555) 019-2831' WHERE email = 'admin@crmx.io'`).run();
-    db.prepare(`UPDATE users SET name = 'Sarah Jenkins (Sales Head)', phone = '+1 (555) 014-9283' WHERE email = 'manager@crmx.io'`).run();
-    db.prepare(`UPDATE users SET name = 'Alex Turner (Senior Agent)', email = 'agent@crmx.io', phone = '+1 (555) 017-8294' WHERE email = 'amit@crmx.io' OR email = 'agent@crmx.io'`).run();
-    db.prepare(`UPDATE users SET name = 'Emma Wilson (Agent)', email = 'emma@crmx.io', phone = '+1 (555) 016-3728' WHERE email = 'sneha@crmx.io' OR email = 'emma@crmx.io'`).run();
-
-    // Update customers to English data
-    db.prepare(`
-      UPDATE customers SET
-        name = 'Robert Miller',
-        phone = '+1 (555) 234-5678',
-        phone_normalized = '5552345678',
-        email = 'robert@millerenterprises.com',
-        company = 'Miller Global Enterprises',
-        city = 'New York',
-        address = '742 Evergreen Terrace, New York, NY'
-      WHERE id = 'cust-101' OR customer_code = 'CUST-001'
-    `).run();
-    db.prepare(`
-      UPDATE customers SET
-        name = 'David Clark',
-        phone = '+1 (555) 345-6789',
-        phone_normalized = '5553456789',
-        email = 'david@apexlogistics.com',
-        company = 'Apex Logistics',
-        city = 'Chicago',
-        address = '123 Michigan Ave, Chicago, IL'
-      WHERE customer_code = 'CUST-0002'
-    `).run();
-    db.prepare(`
-      UPDATE customers SET
-        name = 'James Anderson',
-        phone = '+1 (555) 789-0123',
-        phone_normalized = '5557890123',
-        email = 'james@andersonco.com',
-        company = 'Anderson & Co. Global',
-        city = 'Boston',
-        address = '450 Boylston St, Boston, MA'
-      WHERE customer_code = 'CUST-0003'
-    `).run();
-
-    // Update leads to English data
-    db.prepare(`UPDATE leads SET customer_name = 'Robert Miller', phone = '+1 (555) 234-5678', phone_normalized = '5552345678', email = 'robert@millerenterprises.com', company_name = 'Miller Global Enterprises', city = 'New York' WHERE id = 'lead-101'`).run();
-    db.prepare(`UPDATE leads SET customer_name = 'David Clark', phone = '+1 (555) 345-6789', phone_normalized = '5553456789', email = 'david@apexlogistics.com', company_name = 'Apex Logistics', city = 'Chicago' WHERE id = 'lead-102'`).run();
-    db.prepare(`UPDATE leads SET customer_name = 'Emily Watson', phone = '+1 (555) 456-7890', phone_normalized = '5554567890', email = 'emily@technovaresolutions.com', company_name = 'Technovare Solutions', city = 'San Francisco' WHERE id = 'lead-103'`).run();
-    db.prepare(`UPDATE leads SET customer_name = 'Michael Taylor', phone = '+1 (555) 567-8901', phone_normalized = '5555678901', email = 'michael@taylormfg.com', company_name = 'Taylor Manufacturing', city = 'Austin' WHERE id = 'lead-104'`).run();
-    db.prepare(`UPDATE leads SET customer_name = 'Olivia Harris', phone = '+1 (555) 678-9012', phone_normalized = '5556789012', email = 'olivia@harrishealth.com', company_name = 'Harris Healthcare Systems', city = 'Seattle' WHERE id = 'lead-105'`).run();
-    db.prepare(`UPDATE leads SET customer_name = 'James Anderson', phone = '+1 (555) 789-0123', phone_normalized = '5557890123', email = 'james@andersonco.com', company_name = 'Anderson & Co. Global', city = 'Boston' WHERE id = 'lead-106'`).run();
-
-    // Update dynamically created orders & tracking
-    db.prepare(`
-      UPDATE orders SET
-        customer_name = 'James Anderson',
-        customer_phone = '+1 (555) 789-0123',
-        customer_phone_normalized = '5557890123',
-        start_location = 'New York Logistics Center (Warehouse B)',
-        current_location = 'Philadelphia Regional Transit Hub',
-        end_location = '450 Boylston St, Boston, MA'
-      WHERE order_code = 'ORD-0003'
-    `).run();
-
-    // Update order tracking
-    db.prepare(`UPDATE order_tracking SET location = 'New York Logistics Center (Warehouse A)', updated_by_name = 'John Davis' WHERE id = 'trk-1'`).run();
-    db.prepare(`UPDATE order_tracking SET location = 'Chicago Distribution Center', updated_by_name = 'John Davis' WHERE id = 'trk-2'`).run();
-    db.prepare(`UPDATE order_tracking SET location = 'Boston Fulfillment Hub', updated_by_name = 'John Davis' WHERE id = 'trk-3'`).run();
-    db.prepare(`UPDATE order_tracking SET location = 'Philadelphia Regional Transit Hub', remarks = 'Checkpoint updated: Philadelphia Regional Transit Hub (Status: In Transit)' WHERE location = 'Jaipur National Highway Transit Checkpoint' AND remarks LIKE '%Jaipur%'`).run();
-    db.prepare(`UPDATE order_tracking SET location = 'Philadelphia Regional Transit Hub', remarks = 'Truck cleared regional transit hub' WHERE location = 'Jaipur National Highway Transit Checkpoint'`).run();
-    db.prepare(`UPDATE order_tracking SET location = 'New York Logistics Center (Warehouse B)', remarks = 'Order initiated: New York Logistics Center (Warehouse B) ➔ Destination: 450 Boylston St, Boston, MA' WHERE location = 'Delhi Warehouse Terminal B'`).run();
-    db.prepare(`UPDATE order_tracking SET updated_by_name = 'Alex Turner (Senior Agent)' WHERE updated_by_name = 'Amit Verma (Senior Agent)'`).run();
-    db.prepare(`UPDATE order_tracking SET updated_by_name = 'John Davis (Admin)' WHERE updated_by_name = 'Rajesh Sharma (Admin)' OR updated_by_name = 'Rajesh Sharma'`).run();
-
-    // Update lead activities and follow-ups
-    db.prepare(`UPDATE lead_activities SET user_name = 'John Davis (Admin)' WHERE user_id = 'usr-admin-1'`).run();
-    db.prepare(`UPDATE lead_activities SET user_name = 'Alex Turner (Senior Agent)' WHERE user_id = 'usr-agt-1'`).run();
-    db.prepare(`UPDATE follow_ups SET purpose = 'Follow-up with David Clark' WHERE lead_id = 'lead-102'`).run();
-    db.prepare(`UPDATE follow_ups SET purpose = 'Follow-up with Emily Watson' WHERE lead_id = 'lead-103'`).run();
-    db.prepare(`UPDATE follow_ups SET purpose = 'Follow-up with Michael Taylor' WHERE lead_id = 'lead-104'`).run();
-    db.prepare(`UPDATE follow_ups SET purpose = 'Follow-up with Olivia Harris' WHERE lead_id = 'lead-105'`).run();
-    db.prepare(`UPDATE follow_ups SET purpose = 'Follow-up with James Anderson' WHERE lead_id = 'lead-106'`).run();
+    if (!existingColumns.includes('customer_email')) {
+      db.exec("ALTER TABLE orders ADD COLUMN customer_email TEXT");
+    }
+    if (!existingColumns.includes('delivery_address')) {
+      db.exec("ALTER TABLE orders ADD COLUMN delivery_address TEXT");
+    }
+    if (!existingColumns.includes('product_details')) {
+      db.exec("ALTER TABLE orders ADD COLUMN product_details TEXT");
+    }
+    if (!existingColumns.includes('payment_method')) {
+      db.exec("ALTER TABLE orders ADD COLUMN payment_method TEXT DEFAULT 'Bank Transfer'");
+    }
+    if (!existingColumns.includes('deposit_amount')) {
+      db.exec("ALTER TABLE orders ADD COLUMN deposit_amount REAL DEFAULT 0");
+      db.exec("UPDATE orders SET deposit_amount = CASE WHEN payment_status = 'Paid' THEN order_amount ELSE 0 END");
+    }
+    if (!existingColumns.includes('due_balance')) {
+      db.exec("ALTER TABLE orders ADD COLUMN due_balance REAL DEFAULT 0");
+      db.exec("UPDATE orders SET due_balance = MAX(0, order_amount - COALESCE(deposit_amount, 0))");
+    }
+    if (!existingColumns.includes('shipping_date')) {
+      db.exec("ALTER TABLE orders ADD COLUMN shipping_date DATETIME");
+    }
   } catch (err) {
     console.error('Migration error on orders table:', err);
   }
 
-  // Audit Logs table
+  // Audit Logs table (Centralized Activity Log)
   db.exec(`
     CREATE TABLE IF NOT EXISTS audit_logs (
       id TEXT PRIMARY KEY,
       user_id TEXT,
       user_name TEXT,
       action TEXT NOT NULL,
+      activity_type TEXT,
       entity_type TEXT NOT NULL,
       entity_id TEXT NOT NULL,
       details TEXT,
+      previous_data TEXT,
+      updated_data TEXT,
+      metadata TEXT,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     );
 
     CREATE INDEX IF NOT EXISTS idx_audit_logs_entity ON audit_logs(entity_type, entity_id);
   `);
+
+  try {
+    const auditCols = (db.prepare('PRAGMA table_info(audit_logs)').all() as any[]).map((c) => c.name);
+    if (!auditCols.includes('activity_type')) db.exec("ALTER TABLE audit_logs ADD COLUMN activity_type TEXT");
+    if (!auditCols.includes('previous_data')) db.exec("ALTER TABLE audit_logs ADD COLUMN previous_data TEXT");
+    if (!auditCols.includes('updated_data')) db.exec("ALTER TABLE audit_logs ADD COLUMN updated_data TEXT");
+    if (!auditCols.includes('metadata')) db.exec("ALTER TABLE audit_logs ADD COLUMN metadata TEXT");
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_audit_logs_user ON audit_logs(user_id);
+      CREATE INDEX IF NOT EXISTS idx_audit_logs_type ON audit_logs(activity_type);
+      CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at);
+      CREATE INDEX IF NOT EXISTS idx_leads_created_by ON leads(created_by);
+      CREATE INDEX IF NOT EXISTS idx_leads_created_at ON leads(created_at);
+    `);
+  } catch (err) {
+    console.error('Audit logs column migration note:', err);
+  }
 
   // Web Forms table
   db.exec(`
@@ -530,14 +521,39 @@ export function initDatabase() {
     CREATE INDEX IF NOT EXISTS idx_web_forms_active ON web_forms(is_active);
   `);
 
-  seedInitialData();
+  // Only seed local sample data immediately if MongoDB is not configured.
+  // When MONGODB_URI is configured, connectMongoDB() hydrates SQLite from MongoDB Atlas.
+  if (!process.env.MONGODB_URI) {
+    seedInitialData();
+    ensureSystemPermissions();
+  }
+}
 
-  // Keep system role permission matrices in sync for newly added permission keys
+export function ensureSystemPermissions() {
   try {
-    db.prepare("INSERT OR IGNORE INTO role_permissions (id, role_slug, permission) VALUES ('rp-admin-manage_forms', 'admin', 'manage_forms')").run();
-    db.prepare("INSERT OR IGNORE INTO role_permissions (id, role_slug, permission) VALUES ('rp-manager-manage_forms', 'manager', 'manage_forms')").run();
-    db.prepare("INSERT OR IGNORE INTO role_permissions (id, role_slug, permission) VALUES ('rp-agent-view_analytics', 'agent', 'view_analytics')").run();
-    db.prepare("INSERT OR IGNORE INTO role_permissions (id, role_slug, permission) VALUES ('rp-manager-view_all_leads', 'manager', 'view_all_leads')").run();
+    const existingRoles = db.prepare('SELECT slug FROM roles').all() as Array<{ slug: string }>;
+    const roleSet = new Set(existingRoles.map((r) => r.slug));
+    if (roleSet.has('admin')) {
+      db.prepare("INSERT OR IGNORE INTO role_permissions (id, role_slug, permission) VALUES ('rp-admin-manage_forms', 'admin', 'manage_forms')").run();
+      db.prepare("INSERT OR IGNORE INTO role_permissions (id, role_slug, permission) VALUES ('rp-admin-view_employee_analytics', 'admin', 'view_employee_analytics')").run();
+    }
+    if (roleSet.has('manager')) {
+      db.prepare("INSERT OR IGNORE INTO role_permissions (id, role_slug, permission) VALUES ('rp-manager-manage_forms', 'manager', 'manage_forms')").run();
+      db.prepare("INSERT OR IGNORE INTO role_permissions (id, role_slug, permission) VALUES ('rp-manager-view_all_leads', 'manager', 'view_all_leads')").run();
+      db.prepare("INSERT OR IGNORE INTO role_permissions (id, role_slug, permission) VALUES ('rp-manager-view_employee_analytics', 'manager', 'view_employee_analytics')").run();
+    }
+    if (roleSet.has('agent')) {
+      db.prepare("INSERT OR IGNORE INTO role_permissions (id, role_slug, permission) VALUES ('rp-agent-view_analytics', 'agent', 'view_analytics')").run();
+    }
+
+    // Backfill newly added order billing/deposit columns & currency symbols after MongoDB hydration
+    db.exec("UPDATE orders SET deposit_amount = CASE WHEN payment_status = 'Paid' THEN order_amount ELSE 0 END WHERE deposit_amount IS NULL");
+    db.exec("UPDATE orders SET due_balance = MAX(0, order_amount - COALESCE(deposit_amount, 0)) WHERE due_balance IS NULL");
+    const rupeeChar = '\u20B9';
+    db.prepare("UPDATE web_forms SET fields = REPLACE(fields, ?, '$') WHERE fields LIKE ?").run(
+      rupeeChar,
+      `%${rupeeChar}%`
+    );
   } catch (permErr) {
     console.error('Role permission sync note:', permErr);
   }
@@ -559,7 +575,7 @@ export function normalizePhone(phone: string): string {
   return digits;
 }
 
-function seedInitialData() {
+export function seedInitialData() {
   // Roles & Permissions Seeding
   const existingRoles = db.prepare('SELECT count(*) as count FROM roles').get() as { count: number };
   if (existingRoles.count === 0) {
@@ -861,7 +877,7 @@ function seedInitialData() {
       { id: 'field_email', label: 'Business Email', type: 'email', placeholder: 'jane@company.com', required: true, mapToLeadField: 'email' },
       { id: 'field_company', label: 'Company / Organization', type: 'text', placeholder: 'Acme Corporation', required: false, mapToLeadField: 'company_name' },
       { id: 'field_city', label: 'City / Region', type: 'text', placeholder: 'San Francisco, CA', required: false, mapToLeadField: 'city' },
-      { id: 'field_budget', label: 'Estimated Deal / Budget (₹)', type: 'number', placeholder: '15000', required: false, mapToLeadField: 'estimated_deal_value' },
+      { id: 'field_budget', label: 'Estimated Deal / Budget ($)', type: 'number', placeholder: '15000', required: false, mapToLeadField: 'estimated_deal_value' },
       { id: 'field_service', label: 'Interested Solution', type: 'select', placeholder: 'Select solution...', required: false, options: ['Enterprise CRM Suite', 'Cloud Data Migration', 'API & ERP Integration', 'Sales Pipeline Automation', 'Dedicated Account Support'] },
       { id: 'field_notes', label: 'Project Scope & Requirements', type: 'textarea', placeholder: 'Tell us about your team size, current sales workflow, and timeline...', required: false, mapToLeadField: 'notes' }
     ];
@@ -885,5 +901,13 @@ function seedInitialData() {
       1,
       'usr-admin-1'
     );
+  } else {
+    try {
+      const rupeeChar = '\u20B9';
+      db.prepare("UPDATE web_forms SET fields = REPLACE(fields, ?, '$') WHERE fields LIKE ?").run(
+        rupeeChar,
+        `%${rupeeChar}%`
+      );
+    } catch {}
   }
 }

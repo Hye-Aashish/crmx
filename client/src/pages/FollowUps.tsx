@@ -124,11 +124,11 @@ export const FollowUps: React.FC<FollowUpsProps> = ({ initialTab }) => {
     if (leadsList.length === 0) {
       try {
         const [leadsRes, custsRes] = await Promise.all([
-          api.getLeads({ limit: 100 }),
-          api.getCustomers({ limit: 100 })
+          api.getLeads({ limit: 1000 }),
+          api.getCustomers({ limit: 1000 })
         ]);
-        setLeadsList(leadsRes.leads || []);
-        setCustomersList(custsRes.customers || []);
+        setLeadsList(leadsRes.data || leadsRes.leads || []);
+        setCustomersList(custsRes.data || custsRes.customers || []);
       } catch (err) {
         console.error('Failed to load contacts for modal:', err);
       }
@@ -489,7 +489,7 @@ export const FollowUps: React.FC<FollowUpsProps> = ({ initialTab }) => {
                         <Phone className="w-3 h-3 text-slate-400" />
                         {fup.lead_phone || fup.customer_phone || 'No phone'}
                       </span>
-                      <span>👤 Assigned: {fup.assigned_user_name || 'Alex Turner'}</span>
+                      <span>👤 Assigned: {fup.assigned_user_name || 'Unassigned'}</span>
                       <span className="font-semibold text-slate-700">
                         🕒 {new Date(fup.scheduled_at).toLocaleString([], {
                           month: 'short',

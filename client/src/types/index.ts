@@ -68,6 +68,9 @@ export interface Lead {
   campaign_name?: string;
   assigned_agent_id?: string;
   assigned_agent_name?: string;
+  created_by?: string;
+  created_by_name?: string;
+  created_by_role?: string;
   stage_id: string;
   stage_name?: string;
   stage_color?: string;
@@ -137,6 +140,9 @@ export interface Customer {
   original_lead_source?: string;
   assigned_agent_id?: string;
   assigned_agent_name?: string;
+  created_by?: string;
+  created_by_name?: string;
+  created_by_role?: string;
   total_orders: number;
   total_order_value: number;
   latest_order_date?: string;
@@ -156,11 +162,17 @@ export interface Order {
   customer_code?: string;
   customer_email?: string;
   customer_address?: string;
+  delivery_address?: string;
   order_date: string;
   product_name: string;
+  product_details?: string;
   quantity: number;
   order_amount: number;
   payment_status: 'Pending' | 'Partial' | 'Paid' | 'Refunded';
+  payment_method?: string;
+  deposit_amount?: number;
+  due_balance?: number;
+  shipping_date?: string;
   invoice_sent?: number;
   order_status: string;
   start_location: string;
@@ -189,6 +201,12 @@ export interface OrderTracking {
 
 export interface DashboardMetrics {
   totalLeads: number;
+  newLeads?: number;
+  hotLeads?: number;
+  totalCalls?: number;
+  newLeadCalls?: number;
+  followUpCalls?: number;
+  leadInvoicesSent?: number;
   pendingFollowUps: number;
   overdueFollowUpsCount: number;
   invoicesSent: number;
@@ -199,5 +217,111 @@ export interface DashboardMetrics {
   totalRevenue: number;
   convertedLeads?: number;
   conversionRate?: string;
+}
+
+export interface ScoreWeights {
+  leadGenerated: number;
+  callConnected: number;
+  followupCompleted: number;
+  taskCompleted: number;
+  leadConverted: number;
+  overduePenalty: number;
+}
+
+export interface EmployeeOverviewStats {
+  totalActiveEmployees: number;
+  onlineEmployeesNow: number;
+  totalLeadsGenerated: number;
+  totalLeadsAssigned: number;
+  totalLeadsPending: number;
+  totalLeadsFollowedUp: number;
+  totalLeadsConverted: number;
+  totalCallsMade: number;
+  totalConnectedCalls: number;
+  totalMissedCalls: number;
+  totalTasksCompleted: number;
+  totalPendingTasks: number;
+  overdueTasks: number;
+  totalMeetingsScheduled: number;
+  totalMeetingsCompleted: number;
+}
+
+export interface EmployeeMetric {
+  employeeId: string;
+  employeeCode: string;
+  name: string;
+  email: string;
+  role: string;
+  department: string;
+  designation: string;
+  avatar?: string;
+  status: string;
+  isOnline: boolean;
+  lastSeenAt: string | null;
+  lastActivity: string;
+  lastActivityAt: string | null;
+  leadsGenerated: number;
+  leadsAssigned: number;
+  callsMade: number;
+  connectedCalls: number;
+  missedCalls: number;
+  followupsCompleted: number;
+  pendingLeads: number;
+  convertedLeads: number;
+  tasksCompleted: number;
+  pendingTasks: number;
+  overdueTasks: number;
+  meetingsScheduled: number;
+  meetingsCompleted: number;
+  conversionRate: number;
+  productivityScore: number;
+}
+
+export interface AuthorizedEmployee {
+  id: string;
+  name: string;
+  email: string;
+  role: string;
+  department: string;
+  designation: string;
+  avatar?: string;
+  status: string;
+  online: boolean;
+  lastSeenAt: string | null;
+  lastAction?: string;
+}
+
+export interface ActivityTimelineItem {
+  id: string;
+  userId: string;
+  employeeName: string;
+  action: string;
+  activityType: string;
+  entityType: string;
+  entityId: string;
+  description: string;
+  previousData?: any;
+  updatedData?: any;
+  metadata?: any;
+  timestamp: string;
+}
+
+export interface TaskItem {
+  id: string;
+  title: string;
+  description?: string;
+  priority: 'Low' | 'Medium' | 'High' | 'Urgent';
+  status: 'pending' | 'in_progress' | 'completed' | 'cancelled';
+  due_date?: string;
+  assigned_to: string;
+  assigned_to_name?: string;
+  created_by?: string;
+  lead_id?: string;
+  lead_name?: string;
+  lead_code?: string;
+  customer_id?: string;
+  customer_name?: string;
+  completed_at?: string;
+  created_at: string;
 }
 

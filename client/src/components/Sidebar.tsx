@@ -10,6 +10,7 @@ import {
   ShieldCheck,
   LogOut,
   TrendingUp,
+  Activity,
   X,
   PanelLeftClose,
   PanelLeftOpen
@@ -49,6 +50,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     { id: 'customers', label: 'Customer Profiles', icon: UserCheck, permission: 'view_customers' },
     { id: 'orders', label: 'Orders & Tracking', icon: PackageCheck, permission: 'view_orders' },
     { id: 'search', label: 'Global Phone Search', icon: Search },
+    { id: 'employees', label: 'Employee Monitor', icon: Activity },
     { id: 'users', label: 'Users & Roles', icon: ShieldCheck, anyOf: ['manage_roles', 'manage_users'] as string[] }
   ];
 

@@ -221,7 +221,7 @@ export const GlobalSearch: React.FC<GlobalSearchProps> = ({
                           </td>
                           <td className="py-3 px-3">
                             <div className="font-mono font-bold text-slate-900">
-                              ₹{Number(ord.order_amount).toLocaleString()}
+                              ${Number(ord.order_amount).toLocaleString()}
                             </div>
                             <span
                               className={`inline-block mt-0.5 px-1.5 py-0.5 rounded text-[10px] font-bold ${
@@ -325,7 +325,7 @@ export const GlobalSearch: React.FC<GlobalSearchProps> = ({
                             {c.total_orders || 0}
                           </td>
                           <td className="py-3 px-3 font-mono font-bold text-emerald-700">
-                            ₹{Number(c.total_order_value || 0).toLocaleString()}
+                            ${Number(c.total_order_value || 0).toLocaleString()}
                           </td>
                           <td className="py-3 px-3 text-right">
                             <button
@@ -418,7 +418,7 @@ export const GlobalSearch: React.FC<GlobalSearchProps> = ({
                             </span>
                           </td>
                           <td className="py-3 px-3 text-right font-mono font-bold text-emerald-700">
-                            ₹{Number(ld.estimated_deal_value || 0).toLocaleString()}
+                            ${Number(ld.estimated_deal_value || 0).toLocaleString()}
                           </td>
                           <td className="py-3 px-3 text-right">
                             {onNavigateToLead && (

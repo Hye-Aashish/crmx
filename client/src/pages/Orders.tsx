@@ -32,6 +32,15 @@ interface OrdersProps {
   initialFilter?: string;
 }
 
+const parseUtcAwareDate = (value?: string | null): Date => {
+  if (!value) return new Date();
+  const trimmed = value.trim();
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(trimmed)) {
+    return new Date(trimmed.replace(' ', 'T') + 'Z');
+  }
+  return new Date(trimmed);
+};
+
 export const Orders: React.FC<OrdersProps> = ({
   initialOrderId,
   preselectedCustomerId,
@@ -39,6 +48,7 @@ export const Orders: React.FC<OrdersProps> = ({
 }) => {
   const { hasPermission } = useAuth();
   const canCreateOrders = hasPermission('create_orders');
+  const canUpdateLocation = hasPermission('update_order_location');
   const [orders, setOrders] = useState<Order[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [loading, setLoading] = useState(true);
@@ -50,11 +60,38 @@ export const Orders: React.FC<OrdersProps> = ({
   const [invoiceFilter, setInvoiceFilter] = useState(
     initialFilter === 'invoice_pending' ? '0' : initialFilter === 'invoice_sent' ? '1' : ''
   );
+  const [dateRange, setDateRange] = useState<string>('all');
+  const [customFrom, setCustomFrom] = useState<string>('');
+  const [customTo, setCustomTo] = useState<string>('');
+  const [appliedFrom, setAppliedFrom] = useState<string>('');
+  const [appliedTo, setAppliedTo] = useState<string>('');
+
+  const todayISO = () => new Date().toISOString().split('T')[0];
+
+  const handleSelectRange = (id: string) => {
+    setDateRange(id);
+    if (id !== 'custom') {
+      setAppliedFrom('');
+      setAppliedTo('');
+    }
+  };
+
+  const handleApplyCustom = () => {
+    if (!customFrom || !customTo) return;
+    const from = customFrom <= customTo ? customFrom : customTo;
+    const to = customFrom <= customTo ? customTo : customFrom;
+    setCustomFrom(from);
+    setCustomTo(to);
+    setAppliedFrom(from);
+    setAppliedTo(to);
+    setDateRange('custom');
+  };
 
   // Selected Order for Tracking Timeline View
   const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
   const [trackingHistory, setTrackingHistory] = useState<OrderTracking[]>([]);
   const [loadingTracking, setLoadingTracking] = useState(false);
+  const [activatingCheckpointId, setActivatingCheckpointId] = useState<string | null>(null);
 
   // Update Location Modal
   const [showLocationModal, setShowLocationModal] = useState(false);
@@ -65,7 +102,15 @@ export const Orders: React.FC<OrdersProps> = ({
     order_status: 'In Transit',
     remarks: '',
     payment_status: 'Paid',
-    invoice_sent: false
+    invoice_sent: false,
+    customer_email: '',
+    customer_phone: '',
+    delivery_address: '',
+    product_details: '',
+    order_amount: 0,
+    payment_method: 'Bank Transfer',
+    deposit_amount: 0,
+    shipping_date: ''
   });
 
   // Create Order Modal
@@ -74,9 +119,17 @@ export const Orders: React.FC<OrdersProps> = ({
   );
   const [newOrder, setNewOrder] = useState({
     customer_id: preselectedCustomerId || '',
+    order_date: new Date().toISOString().split('T')[0],
+    customer_email: '',
+    customer_phone: '',
+    delivery_address: '',
     product_name: '',
+    product_details: '',
     quantity: 1,
     order_amount: 0,
+    payment_method: 'Bank Transfer',
+    deposit_amount: 0,
+    shipping_date: '',
     payment_status: 'Pending',
     invoice_sent: false,
     order_status: 'Order Placed',
@@ -90,22 +143,30 @@ export const Orders: React.FC<OrdersProps> = ({
   const loadOrders = async () => {
     setLoading(true);
     try {
+      const dateParams: Record<string, string> = {};
+      if (dateRange === 'custom') {
+        if (appliedFrom && appliedTo) {
+          dateParams.from_date = appliedFrom;
+          dateParams.to_date = appliedTo;
+        }
+      } else if (dateRange && dateRange !== 'all') {
+        dateParams.range = dateRange;
+      }
+
       const [ordersRes, custRes] = await Promise.all([
         api.getOrders({
           search,
           order_status: statusFilter,
           payment_status: paymentFilter,
+          limit: 1000,
+          ...dateParams,
           ...(invoiceFilter !== '' ? { invoice_sent: invoiceFilter } : {})
         }),
-        api.getCustomers()
+        api.getCustomers({ limit: 1000 })
       ]);
 
       setOrders(ordersRes.data || []);
       setCustomers(custRes.data || []);
-
-      if (initialOrderId) {
-        handleViewOrder(initialOrderId);
-      }
     } catch (err) {
       console.error('Failed to load orders:', err);
     } finally {
@@ -129,8 +190,11 @@ export const Orders: React.FC<OrdersProps> = ({
   }, [initialFilter]);
 
   useEffect(() => {
+    if (dateRange === 'custom' && (!appliedFrom || !appliedTo)) {
+      return;
+    }
     loadOrders();
-  }, [search, statusFilter, paymentFilter, invoiceFilter]);
+  }, [search, statusFilter, paymentFilter, invoiceFilter, dateRange, appliedFrom, appliedTo]);
 
   useEffect(() => {
     if (initialOrderId) {
@@ -138,15 +202,19 @@ export const Orders: React.FC<OrdersProps> = ({
     }
   }, [initialOrderId]);
 
-  // When preselected customer changes, auto-fill destination
+  // When preselected customer changes, auto-fill destination & contact details
   useEffect(() => {
     if (preselectedCustomerId && customers.length > 0) {
       const c = customers.find((cust) => cust.id === preselectedCustomerId);
       if (c) {
+        const fullAddr = [c.address, c.city].filter(Boolean).join(', ');
         setNewOrder((prev) => ({
           ...prev,
           customer_id: c.id,
-          end_location: c.address ? `${c.address}, ${c.city || ''}`.trim() : `${c.city || ''} Delivery Address`
+          customer_email: c.email || '',
+          customer_phone: c.phone || '',
+          delivery_address: fullAddr || prev.delivery_address,
+          end_location: fullAddr || (c.city ? `${c.city} Delivery Address` : prev.end_location)
         }));
       }
     }
@@ -154,14 +222,14 @@ export const Orders: React.FC<OrdersProps> = ({
 
   const handleCustomerSelect = (customerId: string) => {
     const cust = customers.find((c) => c.id === customerId);
+    const fullAddr = cust ? [cust.address, cust.city].filter(Boolean).join(', ') : '';
     setNewOrder((prev) => ({
       ...prev,
       customer_id: customerId,
-      end_location: cust?.address
-        ? `${cust.address}, ${cust.city || ''}`.trim()
-        : cust?.city
-        ? `${cust.city} Delivery Address`
-        : prev.end_location
+      customer_email: cust?.email || '',
+      customer_phone: cust?.phone || '',
+      delivery_address: fullAddr || prev.delivery_address,
+      end_location: fullAddr || (cust?.city ? `${cust.city} Delivery Address` : prev.end_location)
     }));
   };
 
@@ -178,16 +246,26 @@ export const Orders: React.FC<OrdersProps> = ({
     }
   };
 
-  const handleOpenLocationModal = (ord: Order) => {
+  const handleOpenLocationModal = (ord: Order, presetLocation?: string, presetStatus?: string) => {
     setSelectedOrder(ord);
+    const totalAmt = Number(ord.order_amount || 0);
+    const defaultDeposit = ord.deposit_amount ?? (ord.payment_status === 'Paid' ? totalAmt : 0);
     setUpdateLocForm({
       start_location: ord.start_location || 'Central Origin Hub',
-      current_location: ord.current_location || ord.start_location || 'In Transit Hub',
+      current_location: presetLocation || ord.current_location || ord.start_location || 'In Transit Hub',
       end_location: ord.end_location || 'Customer Delivery Address',
-      order_status: ord.order_status,
-      remarks: '',
+      order_status: presetStatus || ord.order_status,
+      remarks: presetLocation ? `Checkpoint updated to ${presetLocation}` : '',
       payment_status: ord.payment_status,
-      invoice_sent: !!ord.invoice_sent
+      invoice_sent: !!ord.invoice_sent,
+      customer_email: ord.customer_email || '',
+      customer_phone: ord.customer_phone || '',
+      delivery_address: ord.delivery_address || ord.end_location || '',
+      product_details: ord.product_details || '',
+      order_amount: totalAmt,
+      payment_method: ord.payment_method || 'Bank Transfer',
+      deposit_amount: Number(defaultDeposit),
+      shipping_date: ord.shipping_date ? String(ord.shipping_date).slice(0, 10) : ''
     });
     setShowLocationModal(true);
   };
@@ -226,6 +304,28 @@ export const Orders: React.FC<OrdersProps> = ({
     }
   };
 
+  const handleActivateCheckpoint = async (trk: OrderTracking) => {
+    if (!selectedOrder || !canUpdateLocation) return;
+    setActivatingCheckpointId(trk.id);
+    try {
+      await api.updateOrderLocation(selectedOrder.id, {
+        start_location: selectedOrder.start_location,
+        end_location: selectedOrder.end_location,
+        current_location: trk.location,
+        order_status: trk.order_status,
+        payment_status: selectedOrder.payment_status,
+        invoice_sent: !!selectedOrder.invoice_sent,
+        remarks: `Checkpoint set active: ${trk.location} (Status: ${trk.order_status})`
+      });
+      await loadOrders();
+      await handleViewOrder(selectedOrder.id);
+    } catch (err: any) {
+      alert(err.message || 'Failed to activate checkpoint');
+    } finally {
+      setActivatingCheckpointId(null);
+    }
+  };
+
   const handleCreateOrderSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
@@ -233,9 +333,17 @@ export const Orders: React.FC<OrdersProps> = ({
       setShowCreateModal(false);
       setNewOrder({
         customer_id: '',
+        order_date: new Date().toISOString().split('T')[0],
+        customer_email: '',
+        customer_phone: '',
+        delivery_address: '',
         product_name: '',
+        product_details: '',
         quantity: 1,
         order_amount: 0,
+        payment_method: 'Bank Transfer',
+        deposit_amount: 0,
+        shipping_date: '',
         payment_status: 'Pending',
         invoice_sent: false,
         order_status: 'Order Placed',
@@ -285,28 +393,103 @@ export const Orders: React.FC<OrdersProps> = ({
 
   return (
     <div className="page-wrap">
-      {/* Top Header & Summary */}
-      <div className="page-header">
-        <div>
-          <h1 className="page-title">
-            <span className="title-icon">
-              <PackageCheck className="w-5 h-5" />
-            </span>
-            <span className="leading-tight">Order Management & Tracking</span>
-          </h1>
-          <p className="page-subtitle sm:ml-[3.25rem]">
-            Track shipments across start, current, and delivery locations.
-          </p>
+      {/* Top Header & Date Range Filter */}
+      <div className="space-y-3">
+        <div className="page-header">
+          <div>
+            <h1 className="page-title">
+              <span className="title-icon">
+                <PackageCheck className="w-5 h-5" />
+              </span>
+              <span className="leading-tight">Order Management & Tracking</span>
+            </h1>
+            <p className="page-subtitle sm:ml-[3.25rem]">
+              Track shipments across start, current, and delivery locations.
+            </p>
+          </div>
+
+          <div className="flex flex-col lg:flex-row lg:items-center gap-2.5 self-start sm:self-auto w-full lg:w-auto">
+            {/* Date Filter Pills */}
+            <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-white/95 backdrop-blur-sm border border-emerald-900/10 rounded-2xl shadow-[0_8px_24px_rgba(16,185,129,0.06)] w-fit max-w-full shrink-0">
+              {[
+                { id: 'today', label: 'Today' },
+                { id: '7d', label: 'Last 7 Days' },
+                { id: '30d', label: 'This Month' },
+                { id: 'last_month', label: 'Last Month' },
+                { id: 'all', label: 'All Time' },
+                { id: 'custom', label: 'Custom' }
+              ].map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => handleSelectRange(item.id)}
+                  className={`px-2.5 sm:px-3 py-1.5 rounded-xl text-[11px] sm:text-xs font-semibold whitespace-nowrap transition-all ${
+                    dateRange === item.id
+                      ? 'bg-emerald-600 text-white shadow-md shadow-emerald-600/25'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+                  }`}
+                >
+                  {item.id === 'custom' ? (
+                    <span className="inline-flex items-center gap-1">
+                      <Calendar className="w-3 h-3" />
+                      {item.label}
+                    </span>
+                  ) : (
+                    item.label
+                  )}
+                </button>
+              ))}
+            </div>
+
+            {canCreateOrders && (
+              <button
+                onClick={() => setShowCreateModal(true)}
+                className="btn-primary self-start sm:self-auto w-full sm:w-auto shrink-0"
+              >
+                <Plus className="w-4 h-4" />
+                Create Order
+              </button>
+            )}
+          </div>
         </div>
 
-        {canCreateOrders && (
-          <button
-            onClick={() => setShowCreateModal(true)}
-            className="btn-primary self-start sm:self-auto w-full sm:w-auto"
-          >
-            <Plus className="w-4 h-4" />
-            Create Order
-          </button>
+        {dateRange === 'custom' && (
+          <div className="flex flex-col sm:flex-row sm:items-end gap-2 p-3 bg-white border border-emerald-200 rounded-xl shadow-xs">
+            <div className="flex-1 min-w-0">
+              <label className="block text-[11px] font-bold text-slate-500 mb-1">From Date</label>
+              <input
+                type="date"
+                value={customFrom}
+                max={customTo || todayISO()}
+                onChange={(e) => setCustomFrom(e.target.value)}
+                className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-medium text-slate-800 focus:outline-none focus:border-emerald-600"
+              />
+            </div>
+            <div className="flex-1 min-w-0">
+              <label className="block text-[11px] font-bold text-slate-500 mb-1">To Date</label>
+              <input
+                type="date"
+                value={customTo}
+                min={customFrom}
+                max={todayISO()}
+                onChange={(e) => setCustomTo(e.target.value)}
+                className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-medium text-slate-800 focus:outline-none focus:border-emerald-600"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={handleApplyCustom}
+              disabled={!customFrom || !customTo}
+              className="w-full sm:w-auto px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-bold rounded-lg transition-colors"
+            >
+              Apply Range
+            </button>
+            {appliedFrom && appliedTo && (
+              <p className="text-[11px] text-emerald-700 font-semibold sm:pb-2 sm:whitespace-nowrap">
+                {appliedFrom} → {appliedTo}
+              </p>
+            )}
+          </div>
         )}
       </div>
 
@@ -339,7 +522,7 @@ export const Orders: React.FC<OrdersProps> = ({
         <div className="kpi-tile">
           <div className="text-xs font-semibold text-slate-500">Total Order Volume</div>
           <div className="font-display text-2xl font-black font-mono text-emerald-800 mt-1">
-            ₹{totalRevenue.toLocaleString()}
+            ${totalRevenue.toLocaleString()}
           </div>
           <div className="text-[11px] text-slate-500 font-medium mt-0.5">Cumulative billing</div>
         </div>
@@ -398,13 +581,22 @@ export const Orders: React.FC<OrdersProps> = ({
       {/* Orders Table with 3 Locations */}
       <div className="panel-flush">
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
+          <table className="w-full text-left text-xs min-w-[1650px]">
             <thead>
-              <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold uppercase tracking-wider text-[11px]">
+              <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold uppercase tracking-wider text-[11px] whitespace-nowrap">
+                <th className="py-3 px-3">SR NO</th>
                 <th className="py-3 px-3">Order Code</th>
-                <th className="py-3 px-3">Customer Details</th>
-                <th className="py-3 px-3">Product / Service</th>
-                <th className="py-3 px-3">Amount</th>
+                <th className="py-3 px-3">Customer Name</th>
+                <th className="py-3 px-3">Order Date</th>
+                <th className="py-3 px-3">Email</th>
+                <th className="py-3 px-3">Contact</th>
+                <th className="py-3 px-3">Address</th>
+                <th className="py-3 px-3">Product Details</th>
+                <th className="py-3 px-3">Total Payment</th>
+                <th className="py-3 px-3">Payment Method</th>
+                <th className="py-3 px-3">Deposit</th>
+                <th className="py-3 px-3">Due Balance</th>
+                <th className="py-3 px-3">Shipping Date</th>
                 <th className="py-3 px-3">Status</th>
                 <th className="py-3 px-3">3-Point Route Journey</th>
                 <th className="py-3 px-3 text-right">Actions</th>
@@ -413,21 +605,30 @@ export const Orders: React.FC<OrdersProps> = ({
             <tbody className="divide-y divide-slate-100 font-medium text-slate-700">
               {loading ? (
                 <tr>
-                  <td colSpan={7} className="py-10 text-center text-slate-400">
+                  <td colSpan={16} className="py-10 text-center text-slate-400">
                     Loading orders...
                   </td>
                 </tr>
               ) : orders.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="py-10 text-center text-slate-400">
+                  <td colSpan={16} className="py-10 text-center text-slate-400">
                     No orders found matching filters.
                   </td>
                 </tr>
               ) : (
-                orders.map((ord) => (
+                orders.map((ord, idx) => {
+                  const totalPayment = Number(ord.order_amount || 0);
+                  const deposit = Number(ord.deposit_amount ?? (ord.payment_status === 'Paid' ? totalPayment : 0));
+                  const dueBalance = Number(ord.due_balance ?? Math.max(0, totalPayment - deposit));
+                  return (
                   <tr key={ord.id} className="hover:bg-slate-50/70 transition-colors">
+                    {/* SR NO */}
+                    <td className="py-3 px-3 font-mono font-bold text-slate-500">
+                      {idx + 1}
+                    </td>
+
                     {/* Order Code */}
-                    <td className="py-3 px-3">
+                    <td className="py-3 px-3 whitespace-nowrap">
                       <button
                         onClick={() => handleViewOrder(ord.id)}
                         className="font-mono font-bold text-emerald-700 hover:text-emerald-900 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200"
@@ -436,24 +637,50 @@ export const Orders: React.FC<OrdersProps> = ({
                       </button>
                     </td>
 
-                    {/* Customer */}
-                    <td className="py-3 px-3">
+                    {/* Customer Name */}
+                    <td className="py-3 px-3 whitespace-nowrap">
                       <div className="font-semibold text-slate-900">{ord.customer_name}</div>
-                      <div className="text-[11px] font-mono text-slate-500">{ord.customer_phone}</div>
                     </td>
 
-                    {/* Product */}
-                    <td className="py-3 px-3">
-                      <div className="font-medium text-slate-800 truncate max-w-[170px]">
+                    {/* Order Date */}
+                    <td className="py-3 px-3 whitespace-nowrap text-slate-600">
+                      {ord.order_date ? new Date(ord.order_date).toLocaleDateString() : '—'}
+                    </td>
+
+                    {/* Email */}
+                    <td className="py-3 px-3 max-w-[180px] truncate text-slate-600" title={ord.customer_email || ''}>
+                      {ord.customer_email || '—'}
+                    </td>
+
+                    {/* Contact */}
+                    <td className="py-3 px-3 whitespace-nowrap font-mono text-slate-600">
+                      {ord.customer_phone || '—'}
+                    </td>
+
+                    {/* Address */}
+                    <td className="py-3 px-3 max-w-[200px]">
+                      <div className="truncate text-slate-600" title={ord.delivery_address || ord.end_location || ''}>
+                        {ord.delivery_address || ord.end_location || '—'}
+                      </div>
+                    </td>
+
+                    {/* Product Details */}
+                    <td className="py-3 px-3 max-w-[200px]">
+                      <div className="font-medium text-slate-800 truncate" title={ord.product_name}>
                         {ord.product_name}
                       </div>
+                      {ord.product_details && (
+                        <div className="text-[11px] text-slate-500 truncate" title={ord.product_details}>
+                          {ord.product_details}
+                        </div>
+                      )}
                       <div className="text-[11px] text-slate-400">Qty: {ord.quantity}</div>
                     </td>
 
-                    {/* Amount & Payment */}
-                    <td className="py-3 px-3">
+                    {/* Total Payment & Invoice/Status */}
+                    <td className="py-3 px-3 whitespace-nowrap">
                       <div className="font-mono font-bold text-slate-900">
-                        ₹{Number(ord.order_amount).toLocaleString()}
+                        ${totalPayment.toLocaleString()}
                       </div>
                       <div className="flex flex-wrap items-center gap-1 mt-0.5">
                         <span
@@ -467,9 +694,10 @@ export const Orders: React.FC<OrdersProps> = ({
                         </span>
                         <button
                           type="button"
+                          disabled={!canUpdateLocation}
                           onClick={() => handleToggleInvoice(ord)}
-                          title="Toggle invoice sent"
-                          className={`inline-block px-1.5 py-0.2 rounded text-[10px] font-bold border transition-colors ${
+                          title={canUpdateLocation ? 'Toggle invoice sent' : 'No permission to update order'}
+                          className={`inline-block px-1.5 py-0.2 rounded text-[10px] font-bold border transition-colors disabled:opacity-60 disabled:cursor-not-allowed ${
                             ord.invoice_sent
                               ? 'bg-sky-100 text-sky-800 border-sky-200 hover:bg-sky-200'
                               : 'bg-slate-100 text-slate-600 border-slate-200 hover:bg-slate-200'
@@ -478,6 +706,30 @@ export const Orders: React.FC<OrdersProps> = ({
                           {ord.invoice_sent ? 'Invoice Sent' : 'Invoice Pending'}
                         </button>
                       </div>
+                    </td>
+
+                    {/* Payment Method */}
+                    <td className="py-3 px-3 whitespace-nowrap">
+                      <span className="inline-block px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 text-[11px] font-semibold border border-slate-200">
+                        {ord.payment_method || 'Bank Transfer'}
+                      </span>
+                    </td>
+
+                    {/* Deposit */}
+                    <td className="py-3 px-3 whitespace-nowrap font-mono font-semibold text-emerald-700">
+                      ${deposit.toLocaleString()}
+                    </td>
+
+                    {/* Due Balance */}
+                    <td className="py-3 px-3 whitespace-nowrap font-mono font-bold">
+                      <span className={dueBalance > 0 ? 'text-rose-600' : 'text-emerald-700'}>
+                        ${dueBalance.toLocaleString()}
+                      </span>
+                    </td>
+
+                    {/* Shipping Date */}
+                    <td className="py-3 px-3 whitespace-nowrap text-slate-600">
+                      {ord.shipping_date ? new Date(ord.shipping_date).toLocaleDateString() : '—'}
                     </td>
 
                     {/* Order Status */}
@@ -518,14 +770,16 @@ export const Orders: React.FC<OrdersProps> = ({
                     {/* Tracking Actions */}
                     <td className="py-3 px-3 text-right">
                       <div className="flex items-center justify-end gap-1.5">
-                        <button
-                          onClick={() => handleOpenLocationModal(ord)}
-                          className="px-2.5 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-lg text-xs font-bold transition-all flex items-center gap-1"
-                          title="Update current checkpoint or location"
-                        >
-                          <Navigation className="w-3 h-3 text-emerald-600" />
-                          Update Hub
-                        </button>
+                        {canUpdateLocation && (
+                          <button
+                            onClick={() => handleOpenLocationModal(ord)}
+                            className="px-2.5 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-lg text-xs font-bold transition-all flex items-center gap-1"
+                            title="Update current checkpoint or location"
+                          >
+                            <Navigation className="w-3 h-3 text-emerald-600" />
+                            Update Hub
+                          </button>
+                        )}
                         <button
                           onClick={() => handleViewOrder(ord.id)}
                           className="p-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg transition-all"
@@ -536,7 +790,8 @@ export const Orders: React.FC<OrdersProps> = ({
                       </div>
                     </td>
                   </tr>
-                ))
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -576,6 +831,68 @@ export const Orders: React.FC<OrdersProps> = ({
                 </select>
               </div>
 
+              {/* Order Date, Shipping Date, Email, Contact & Address */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">Order Date</label>
+                  <input
+                    type="date"
+                    value={newOrder.order_date}
+                    onChange={(e) => setNewOrder({ ...newOrder, order_date: e.target.value })}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium text-slate-800 focus:outline-none focus:border-emerald-600"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">Shipping Date</label>
+                  <input
+                    type="date"
+                    value={newOrder.shipping_date}
+                    onChange={(e) => setNewOrder({ ...newOrder, shipping_date: e.target.value })}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium text-slate-800 focus:outline-none focus:border-emerald-600"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">Email</label>
+                  <input
+                    type="email"
+                    value={newOrder.customer_email}
+                    onChange={(e) => setNewOrder({ ...newOrder, customer_email: e.target.value })}
+                    placeholder="customer@example.com"
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium focus:outline-none focus:border-emerald-600"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">Contact</label>
+                  <input
+                    type="text"
+                    value={newOrder.customer_phone}
+                    onChange={(e) => setNewOrder({ ...newOrder, customer_phone: e.target.value })}
+                    placeholder="+91 9876543210"
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium focus:outline-none focus:border-emerald-600"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">Address</label>
+                <input
+                  type="text"
+                  value={newOrder.delivery_address}
+                  onChange={(e) =>
+                    setNewOrder({
+                      ...newOrder,
+                      delivery_address: e.target.value,
+                      end_location: newOrder.end_location || e.target.value
+                    })
+                  }
+                  placeholder="Full delivery / billing address"
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium focus:outline-none focus:border-emerald-600"
+                />
+              </div>
+
               {/* Product and Amount */}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div className="sm:col-span-2">
@@ -601,9 +918,20 @@ export const Orders: React.FC<OrdersProps> = ({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">Product Details</label>
+                <input
+                  type="text"
+                  value={newOrder.product_details}
+                  onChange={(e) => setNewOrder({ ...newOrder, product_details: e.target.value })}
+                  placeholder="Variant, specs, SKU, configuration..."
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium focus:outline-none focus:border-emerald-600"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
-                  <label className="block font-bold text-slate-700 mb-1">Order Amount (₹) *</label>
+                  <label className="block font-bold text-slate-700 mb-1">Total Payment ($) *</label>
                   <input
                     type="number"
                     required
@@ -613,6 +941,45 @@ export const Orders: React.FC<OrdersProps> = ({
                     placeholder="e.g. 50000"
                     className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium focus:outline-none focus:border-emerald-600"
                   />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">Deposit ($)</label>
+                  <input
+                    type="number"
+                    min="0"
+                    value={newOrder.deposit_amount}
+                    onChange={(e) => setNewOrder({ ...newOrder, deposit_amount: Number(e.target.value) })}
+                    placeholder="e.g. 15000"
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium focus:outline-none focus:border-emerald-600"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">Due Balance ($)</label>
+                  <input
+                    type="text"
+                    readOnly
+                    value={`$${Math.max(0, Number(newOrder.order_amount || 0) - Number(newOrder.deposit_amount || 0)).toLocaleString()}`}
+                    className="w-full px-3 py-2 bg-slate-100 border border-slate-200 rounded-xl text-xs font-mono font-bold text-rose-600 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">Payment Method</label>
+                  <select
+                    value={newOrder.payment_method}
+                    onChange={(e) => setNewOrder({ ...newOrder, payment_method: e.target.value })}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium text-slate-800 focus:outline-none focus:border-emerald-600"
+                  >
+                    <option value="Bank Transfer">Bank Transfer</option>
+                    <option value="UPI">UPI</option>
+                    <option value="Cash">Cash</option>
+                    <option value="Card">Card</option>
+                    <option value="Cheque">Cheque</option>
+                    <option value="Online">Online</option>
+                    <option value="Other">Other</option>
+                  </select>
                 </div>
                 <div>
                   <label className="block font-bold text-slate-700 mb-1">Payment Status</label>
@@ -889,6 +1256,106 @@ export const Orders: React.FC<OrdersProps> = ({
                 </div>
               </div>
 
+              {/* Payment, Deposit, Due Balance & Shipping Date */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">Total Payment ($)</label>
+                  <input
+                    type="number"
+                    min="0"
+                    value={updateLocForm.order_amount}
+                    onChange={(e) => setUpdateLocForm({ ...updateLocForm, order_amount: Number(e.target.value) })}
+                    className="w-full px-2.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium focus:outline-none focus:border-emerald-600"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">Deposit ($)</label>
+                  <input
+                    type="number"
+                    min="0"
+                    value={updateLocForm.deposit_amount}
+                    onChange={(e) => setUpdateLocForm({ ...updateLocForm, deposit_amount: Number(e.target.value) })}
+                    className="w-full px-2.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium focus:outline-none focus:border-emerald-600"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">Due Balance</label>
+                  <input
+                    type="text"
+                    readOnly
+                    value={`$${Math.max(0, Number(updateLocForm.order_amount || 0) - Number(updateLocForm.deposit_amount || 0)).toLocaleString()}`}
+                    className="w-full px-2.5 py-2 bg-slate-100 border border-slate-200 rounded-xl text-xs font-mono font-bold text-rose-600 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">Payment Method</label>
+                  <select
+                    value={updateLocForm.payment_method}
+                    onChange={(e) => setUpdateLocForm({ ...updateLocForm, payment_method: e.target.value })}
+                    className="w-full px-2.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium text-slate-800 focus:outline-none focus:border-emerald-600"
+                  >
+                    <option value="Bank Transfer">Bank Transfer</option>
+                    <option value="UPI">UPI</option>
+                    <option value="Cash">Cash</option>
+                    <option value="Card">Card</option>
+                    <option value="Cheque">Cheque</option>
+                    <option value="Online">Online</option>
+                    <option value="Other">Other</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">Email</label>
+                  <input
+                    type="email"
+                    value={updateLocForm.customer_email}
+                    onChange={(e) => setUpdateLocForm({ ...updateLocForm, customer_email: e.target.value })}
+                    className="w-full px-2.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium focus:outline-none focus:border-emerald-600"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">Contact</label>
+                  <input
+                    type="text"
+                    value={updateLocForm.customer_phone}
+                    onChange={(e) => setUpdateLocForm({ ...updateLocForm, customer_phone: e.target.value })}
+                    className="w-full px-2.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium focus:outline-none focus:border-emerald-600"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">Shipping Date</label>
+                  <input
+                    type="date"
+                    value={updateLocForm.shipping_date}
+                    onChange={(e) => setUpdateLocForm({ ...updateLocForm, shipping_date: e.target.value })}
+                    className="w-full px-2.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium focus:outline-none focus:border-emerald-600"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">Delivery Address</label>
+                  <input
+                    type="text"
+                    value={updateLocForm.delivery_address}
+                    onChange={(e) => setUpdateLocForm({ ...updateLocForm, delivery_address: e.target.value })}
+                    className="w-full px-2.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium focus:outline-none focus:border-emerald-600"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">Product Details</label>
+                  <input
+                    type="text"
+                    value={updateLocForm.product_details}
+                    onChange={(e) => setUpdateLocForm({ ...updateLocForm, product_details: e.target.value })}
+                    className="w-full px-2.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium focus:outline-none focus:border-emerald-600"
+                  />
+                </div>
+              </div>
+
               <label className="flex items-center gap-2 p-3 rounded-xl border border-sky-200 bg-sky-50/60 cursor-pointer">
                 <input
                   type="checkbox"
@@ -959,83 +1426,194 @@ export const Orders: React.FC<OrdersProps> = ({
             </div>
 
             {/* VISUAL 3-STAGE PROGRESS ROUTE STEPPER */}
-            <div className="bg-emerald-50/70 p-4 rounded-2xl border border-emerald-200 space-y-3">
-              <div className="text-xs font-bold text-emerald-950 flex items-center justify-between">
-                <span className="flex items-center gap-1.5">
-                  <Truck className="w-4 h-4 text-emerald-600" />
-                  3-Location Journey Route
-                </span>
-                <span className="text-[11px] font-semibold text-emerald-700 bg-white px-2 py-0.5 rounded-full border border-emerald-200">
-                  {selectedOrder.order_status}
-                </span>
-              </div>
+            {(() => {
+              const st = selectedOrder.order_status;
+              const isDelivered = st === 'Delivered';
+              const isHoldOrCancelled = st === 'On Hold' || st === 'Cancelled';
+              const progressPct = isDelivered
+                ? 100
+                : st === 'Out for Delivery'
+                  ? 78
+                  : ['Dispatched', 'In Transit', 'Reached Local Hub'].includes(st)
+                    ? 50
+                    : ['Order Placed', 'Processing', 'Confirmed'].includes(st)
+                      ? 18
+                      : 50;
+              const lineColor =
+                st === 'Cancelled'
+                  ? 'bg-red-500'
+                  : st === 'On Hold'
+                    ? 'bg-amber-500'
+                    : 'bg-emerald-600';
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 relative text-xs">
-                {/* 1. Start */}
-                <div className="bg-white p-2.5 rounded-xl border border-emerald-200 shadow-2xs">
-                  <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-700 flex items-center gap-1">
-                    <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
-                    1. Start Location (Origin)
+              return (
+                <div className="bg-emerald-50/70 p-4 rounded-2xl border border-emerald-200 space-y-3.5">
+                  <div className="text-xs font-bold text-emerald-950 flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5">
+                      <Truck className="w-4 h-4 text-emerald-600" />
+                      3-Location Journey Route
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`text-[11px] font-semibold px-2.5 py-0.5 rounded-full border ${
+                          st === 'Cancelled'
+                            ? 'bg-red-50 text-red-700 border-red-200'
+                            : st === 'On Hold'
+                              ? 'bg-amber-50 text-amber-800 border-amber-200'
+                              : 'bg-white text-emerald-700 border-emerald-200'
+                        }`}
+                      >
+                        {selectedOrder.order_status}
+                      </span>
+                    </div>
                   </div>
-                  <div className="font-bold text-slate-800 mt-1 truncate">
-                    {selectedOrder.start_location || 'Central Warehouse'}
-                  </div>
-                  <div className="text-[10px] text-slate-400">Order Initiated</div>
-                </div>
 
-                {/* 2. Current Checkpoint */}
-                <div className="bg-emerald-600 text-white p-2.5 rounded-xl shadow-xs ring-2 ring-emerald-500/30">
-                  <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-100 flex items-center gap-1">
-                    <MapPin className="w-3 h-3 text-white" />
-                    2. Current Checkpoint
+                  {/* Connected Route Progress Track */}
+                  <div className="hidden sm:block px-6 pt-1 pb-0.5">
+                    <div className="relative flex items-center justify-between">
+                      {/* Background track */}
+                      <div className="absolute left-0 right-0 top-1/2 -translate-y-1/2 h-1.5 bg-emerald-200/70 rounded-full" />
+                      {/* Active progress line */}
+                      <div
+                        className={`absolute left-0 top-1/2 -translate-y-1/2 h-1.5 rounded-full transition-all duration-500 ${lineColor}`}
+                        style={{ width: `${progressPct}%` }}
+                      />
+                      {/* Node 1: Start */}
+                      <div className="relative z-10 w-4 h-4 rounded-full bg-emerald-600 border-2 border-white shadow-xs" title="Start Location" />
+                      {/* Node 2: Current */}
+                      <div
+                        className={`relative z-10 w-5 h-5 rounded-full border-2 border-white shadow-sm flex items-center justify-center ${lineColor}`}
+                        title="Current Checkpoint"
+                      >
+                        {!isDelivered && !isHoldOrCancelled && (
+                          <span className="absolute inset-0 rounded-full bg-emerald-500 animate-ping opacity-40" />
+                        )}
+                        <span className="w-2 h-2 rounded-full bg-white relative z-10" />
+                      </div>
+                      {/* Node 3: End */}
+                      <div
+                        className={`relative z-10 w-4 h-4 rounded-full border-2 border-white shadow-xs ${
+                          isDelivered ? 'bg-emerald-600' : 'bg-slate-300'
+                        }`}
+                        title="Delivery Destination"
+                      />
+                    </div>
                   </div>
-                  <div className="font-bold text-white mt-1 truncate">
-                    {selectedOrder.current_location}
-                  </div>
-                  <div className="text-[10px] text-emerald-100">
-                    Updated: {new Date(selectedOrder.last_location_update).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                  </div>
-                </div>
 
-                {/* 3. End */}
-                <div className="bg-white p-2.5 rounded-xl border border-emerald-200 shadow-2xs">
-                  <div className="text-[10px] font-bold uppercase tracking-wider text-slate-600 flex items-center gap-1">
-                    <Flag className="w-2.5 h-2.5 text-slate-600" />
-                    3. End Location (Delivery)
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 relative text-xs">
+                    {/* 1. Start */}
+                    <button
+                      type="button"
+                      disabled={!canUpdateLocation}
+                      onClick={() => canUpdateLocation && handleOpenLocationModal(selectedOrder)}
+                      className="text-left bg-white p-2.5 rounded-xl border border-emerald-200 shadow-2xs hover:border-emerald-400 transition-all disabled:cursor-default"
+                    >
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-700 flex items-center gap-1">
+                        <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
+                        1. Start Location (Origin)
+                      </div>
+                      <div className="font-bold text-slate-800 mt-1 truncate">
+                        {selectedOrder.start_location || 'Central Warehouse'}
+                      </div>
+                      <div className="text-[10px] text-slate-400">Order Initiated</div>
+                    </button>
+
+                    {/* 2. Current Checkpoint */}
+                    <button
+                      type="button"
+                      disabled={!canUpdateLocation}
+                      onClick={() => canUpdateLocation && handleOpenLocationModal(selectedOrder)}
+                      className={`text-left text-white p-2.5 rounded-xl shadow-xs ring-2 transition-all disabled:cursor-default ${
+                        st === 'Cancelled'
+                          ? 'bg-red-600 ring-red-400/40 hover:bg-red-700'
+                          : st === 'On Hold'
+                            ? 'bg-amber-600 ring-amber-400/40 hover:bg-amber-700'
+                            : 'bg-emerald-600 ring-emerald-500/30 hover:bg-emerald-700'
+                      }`}
+                    >
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-white/90 flex items-center gap-1">
+                        <MapPin className="w-3 h-3 text-white" />
+                        2. Current Checkpoint
+                      </div>
+                      <div className="font-bold text-white mt-1 truncate">
+                        {selectedOrder.current_location}
+                      </div>
+                      <div className="text-[10px] text-white/85">
+                        Updated: {parseUtcAwareDate(selectedOrder.last_location_update).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                      </div>
+                    </button>
+
+                    {/* 3. End */}
+                    <button
+                      type="button"
+                      disabled={!canUpdateLocation}
+                      onClick={() => canUpdateLocation && handleOpenLocationModal(selectedOrder)}
+                      className={`text-left p-2.5 rounded-xl border shadow-2xs transition-all disabled:cursor-default ${
+                        isDelivered
+                          ? 'bg-emerald-100/70 border-emerald-400'
+                          : 'bg-white border-emerald-200 hover:border-emerald-400'
+                      }`}
+                    >
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-slate-600 flex items-center gap-1">
+                        <Flag className={`w-2.5 h-2.5 ${isDelivered ? 'text-emerald-700' : 'text-slate-600'}`} />
+                        3. End Location (Delivery)
+                      </div>
+                      <div className="font-bold text-slate-800 mt-1 truncate">
+                        {selectedOrder.end_location || 'Customer Delivery Address'}
+                      </div>
+                      <div className="text-[10px] text-slate-400">
+                        {isDelivered ? 'Delivered' : 'Destination'}
+                      </div>
+                    </button>
                   </div>
-                  <div className="font-bold text-slate-800 mt-1 truncate">
-                    {selectedOrder.end_location || 'Customer Delivery Address'}
-                  </div>
-                  <div className="text-[10px] text-slate-400">Destination</div>
                 </div>
-              </div>
-            </div>
+              );
+            })()}
 
             {/* Quick Meta Grid */}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs bg-slate-50 p-4 rounded-xl border border-slate-100">
               <div>
-                <span className="text-slate-400 font-semibold block text-[11px]">Customer</span>
+                <span className="text-slate-400 font-semibold block text-[11px]">Customer Name</span>
                 <span className="font-bold text-slate-900">{selectedOrder.customer_name}</span>
-                <div className="font-mono text-slate-500 text-[10px]">{selectedOrder.customer_phone}</div>
+                <div className="font-mono text-slate-500 text-[10px]">{selectedOrder.customer_phone || '—'}</div>
+                <div className="text-slate-500 text-[10px] truncate">{selectedOrder.customer_email || '—'}</div>
               </div>
               <div>
-                <span className="text-slate-400 font-semibold block text-[11px]">Total Amount</span>
+                <span className="text-slate-400 font-semibold block text-[11px]">Payment Breakdown</span>
                 <span className="font-mono font-bold text-emerald-700 text-sm">
-                  ₹{Number(selectedOrder.order_amount).toLocaleString()}
+                  Total: ${Number(selectedOrder.order_amount || 0).toLocaleString()}
                 </span>
-                <div className="text-slate-500 text-[10px]">{selectedOrder.payment_status}</div>
+                <div className="text-[10px] text-slate-600 font-mono">
+                  Deposit: ${Number(selectedOrder.deposit_amount ?? (selectedOrder.payment_status === 'Paid' ? selectedOrder.order_amount : 0)).toLocaleString()}
+                </div>
+                <div className="text-[10px] text-rose-600 font-mono font-bold">
+                  Due: ${Number(selectedOrder.due_balance ?? Math.max(0, Number(selectedOrder.order_amount || 0) - Number(selectedOrder.deposit_amount ?? (selectedOrder.payment_status === 'Paid' ? selectedOrder.order_amount : 0)))).toLocaleString()}
+                </div>
               </div>
               <div>
-                <span className="text-slate-400 font-semibold block text-[11px]">Order Date</span>
-                <span className="font-medium text-slate-700">
-                  {new Date(selectedOrder.order_date).toLocaleDateString()}
-                </span>
+                <span className="text-slate-400 font-semibold block text-[11px]">Dates & Method</span>
+                <div className="text-slate-700 font-medium">
+                  Order: {selectedOrder.order_date ? new Date(selectedOrder.order_date).toLocaleDateString() : '—'}
+                </div>
+                <div className="text-slate-700 font-medium">
+                  Ship: {selectedOrder.shipping_date ? new Date(selectedOrder.shipping_date).toLocaleDateString() : 'Not Scheduled'}
+                </div>
+                <div className="text-slate-500 text-[10px]">
+                  Method: {selectedOrder.payment_method || 'Bank Transfer'} ({selectedOrder.payment_status})
+                </div>
               </div>
               <div>
-                <span className="text-slate-400 font-semibold block text-[11px]">Staff / Assigned</span>
-                <span className="font-medium text-slate-700">
-                  {selectedOrder.assigned_staff_name || 'Rajesh Sharma (Admin)'}
-                </span>
+                <span className="text-slate-400 font-semibold block text-[11px]">Product & Address</span>
+                <div className="font-medium text-slate-800 truncate">{selectedOrder.product_name} (Qty {selectedOrder.quantity})</div>
+                {selectedOrder.product_details && (
+                  <div className="text-[10px] text-slate-500 truncate">{selectedOrder.product_details}</div>
+                )}
+                <div className="text-[10px] text-slate-500 truncate" title={selectedOrder.delivery_address || selectedOrder.end_location}>
+                  {selectedOrder.delivery_address || selectedOrder.end_location || '—'}
+                </div>
+                <div className="text-[10px] text-slate-400">
+                  Staff: {selectedOrder.assigned_staff_name || 'Unassigned'}
+                </div>
               </div>
             </div>
 
@@ -1046,58 +1624,148 @@ export const Orders: React.FC<OrdersProps> = ({
                   <History className="w-4 h-4 text-emerald-600" />
                   Checkpoint History Timeline (Audit Log)
                 </h3>
-                <button
-                  onClick={() => handleOpenLocationModal(selectedOrder)}
-                  className="text-xs font-bold text-emerald-700 hover:text-emerald-800 flex items-center gap-1 px-3 py-1 bg-emerald-50 hover:bg-emerald-100 rounded-lg border border-emerald-200 transition-all"
-                >
-                  <Navigation className="w-3.5 h-3.5" />
-                  + Update Checkpoint
-                </button>
+                {canUpdateLocation && (
+                  <button
+                    onClick={() => handleOpenLocationModal(selectedOrder)}
+                    className="text-xs font-bold text-emerald-700 hover:text-emerald-800 flex items-center gap-1 px-3 py-1 bg-emerald-50 hover:bg-emerald-100 rounded-lg border border-emerald-200 transition-all"
+                  >
+                    <Navigation className="w-3.5 h-3.5" />
+                    + Update Checkpoint
+                  </button>
+                )}
               </div>
 
-              <div className="space-y-4 relative before:absolute before:left-3.5 before:top-2 before:bottom-2 before:w-0.5 before:bg-emerald-200">
+              <div className="space-y-4 relative">
                 {loadingTracking ? (
-                  <p className="text-xs text-slate-400 pl-8">Loading checkpoint history...</p>
+                  <p className="text-xs text-slate-400 pl-9">Loading checkpoint history...</p>
                 ) : trackingHistory.length === 0 ? (
-                  <p className="text-xs text-slate-400 pl-8">No checkpoints recorded yet.</p>
+                  <p className="text-xs text-slate-400 pl-9">No checkpoints recorded yet.</p>
                 ) : (
-                  trackingHistory.map((trk, idx) => (
-                    <div key={trk.id} className="relative pl-8 text-xs">
-                      {/* Timeline dot */}
-                      <div
-                        className={`absolute left-2 top-1 w-3.5 h-3.5 rounded-full border-2 ${
-                          idx === 0
-                            ? 'bg-emerald-600 border-white ring-4 ring-emerald-100'
-                            : 'bg-white border-emerald-500'
-                        }`}
-                      ></div>
-                      <div className="flex items-center justify-between font-bold text-slate-900">
-                        <span className="flex items-center gap-1.5">
-                          <MapPin className="w-3.5 h-3.5 text-emerald-600" />
-                          {trk.location}
-                        </span>
-                        <span className="text-[11px] text-slate-400 font-normal">
-                          {new Date(trk.recorded_at).toLocaleString([], {
-                            month: 'short',
-                            day: 'numeric',
-                            hour: '2-digit',
-                            minute: '2-digit'
-                          })}
-                        </span>
+                  trackingHistory.map((trk, idx) => {
+                    const isLatest = idx === 0;
+                    const hasNext = idx < trackingHistory.length - 1;
+                    const isActivating = activatingCheckpointId === trk.id;
+                    return (
+                      <div key={trk.id} className="relative pl-9 text-xs">
+                        {/* Connecting vertical line strictly between dot center and next dot center */}
+                        {hasNext && (
+                          <div
+                            className={`absolute left-[13px] top-5 -bottom-[26px] w-[2px] z-0 rounded-full ${
+                              isLatest
+                                ? 'bg-gradient-to-b from-emerald-500 via-emerald-400 to-emerald-300'
+                                : 'bg-emerald-200'
+                            }`}
+                          />
+                        )}
+
+                        {/* Interactive Timeline Node */}
+                        <button
+                          type="button"
+                          disabled={!canUpdateLocation}
+                          onClick={() =>
+                            canUpdateLocation &&
+                            handleOpenLocationModal(
+                              selectedOrder,
+                              isLatest ? undefined : trk.location,
+                              isLatest ? undefined : trk.order_status
+                            )
+                          }
+                          title={
+                            canUpdateLocation
+                              ? isLatest
+                                ? 'Update active checkpoint'
+                                : `Click to update using "${trk.location}"`
+                              : trk.location
+                          }
+                          className="absolute left-1 top-2.5 w-5 h-5 flex items-center justify-center z-10 rounded-full transition-transform hover:scale-110 disabled:cursor-default disabled:hover:scale-100"
+                        >
+                          {isLatest && (
+                            <span className="absolute inset-0 rounded-full bg-emerald-400 animate-ping opacity-45" />
+                          )}
+                          {isLatest ? (
+                            <span className="relative w-4 h-4 rounded-full bg-emerald-600 border-2 border-white ring-4 ring-emerald-100 flex items-center justify-center">
+                              <span className="w-1.5 h-1.5 rounded-full bg-white" />
+                            </span>
+                          ) : (
+                            <span className="relative w-4 h-4 rounded-full bg-white border-2 border-emerald-500 flex items-center justify-center shadow-2xs">
+                              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                            </span>
+                          )}
+                        </button>
+
+                        <div
+                          className={`rounded-xl p-3 border transition-colors ${
+                            isLatest
+                              ? 'bg-emerald-50/50 border-emerald-200'
+                              : 'bg-white border-slate-100 hover:border-emerald-200'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-2 font-bold text-slate-900">
+                            <span className="flex items-center gap-1.5 min-w-0">
+                              <MapPin className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                              <span className="truncate">{trk.location}</span>
+                              {isLatest && (
+                                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-emerald-600 text-white shrink-0">
+                                  Active
+                                </span>
+                              )}
+                            </span>
+                            <span className="text-[11px] text-slate-400 font-normal shrink-0">
+                              {parseUtcAwareDate(trk.recorded_at).toLocaleString([], {
+                                month: 'short',
+                                day: 'numeric',
+                                hour: '2-digit',
+                                minute: '2-digit'
+                              })}
+                            </span>
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-between gap-2 mt-1">
+                            <span className="text-[11px] font-semibold text-emerald-700">
+                              Status: {trk.order_status}
+                            </span>
+                            {canUpdateLocation && (
+                              <div className="flex items-center gap-2 shrink-0">
+                                {!isLatest && (
+                                  <button
+                                    type="button"
+                                    disabled={isActivating}
+                                    onClick={() => handleActivateCheckpoint(trk)}
+                                    className="text-[11px] font-bold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 px-2 py-0.5 rounded-md transition-colors"
+                                  >
+                                    {isActivating ? 'Updating...' : 'Set Active'}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleOpenLocationModal(
+                                      selectedOrder,
+                                      isLatest ? undefined : trk.location,
+                                      isLatest ? undefined : trk.order_status
+                                    )
+                                  }
+                                  className="text-[11px] font-bold text-emerald-700 hover:text-emerald-900 hover:underline flex items-center gap-1"
+                                >
+                                  <Navigation className="w-3 h-3" />
+                                  {isLatest ? 'Update Hub' : 'Edit & Update'}
+                                </button>
+                              </div>
+                            )}
+                          </div>
+
+                          {trk.remarks && (
+                            <p className="text-slate-600 text-[11px] mt-1.5 bg-slate-50 p-2 rounded-lg border border-slate-100">
+                              {trk.remarks}
+                            </p>
+                          )}
+                          <div className="text-[10px] text-slate-400 mt-1">
+                            Recorded by: {trk.updated_by_name || 'Admin'}
+                          </div>
+                        </div>
                       </div>
-                      <div className="text-[11px] font-semibold text-emerald-700 mt-0.5">
-                        Status: {trk.order_status}
-                      </div>
-                      {trk.remarks && (
-                        <p className="text-slate-600 text-[11px] mt-1 bg-slate-50 p-2 rounded-lg border border-slate-100">
-                          {trk.remarks}
-                        </p>
-                      )}
-                      <div className="text-[10px] text-slate-400 mt-0.5">
-                        Recorded by: {trk.updated_by_name || 'Admin'}
-                      </div>
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             </div>

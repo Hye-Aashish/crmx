@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import { db } from '../config/database';
+import { touchUserPresence } from '../services/realtimeService';
 
 const DEFAULT_DEV_SECRET = 'crmx-dev-only-insecure-secret';
 const INSECURE_EXAMPLE_SECRET = 'crmx-super-secret-jwt-key-2026';
@@ -82,6 +83,7 @@ export function authenticate(req: AuthenticatedRequest, res: Response, next: Nex
       role: dbUser.role,
       permissions: perms.map((p) => p.permission)
     };
+    touchUserPresence(req.user);
     next();
   } catch (err) {
     return res.status(401).json({ error: 'Invalid or expired token.' });
@@ -117,13 +119,30 @@ export function requirePermission(requiredPermission: string) {
   };
 }
 
+export function requireAnyPermission(requiredPermissions: string[], allowedRoles: string[] = []) {
+  return (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    if (!req.user) {
+      return res.status(401).json({ error: 'Unauthenticated.' });
+    }
+    if (req.user.role === 'admin' || allowedRoles.includes(req.user.role)) {
+      return next();
+    }
+    if (req.user.permissions && requiredPermissions.some((p) => req.user!.permissions!.includes(p))) {
+      return next();
+    }
+    return res.status(403).json({
+      error: `Forbidden: Missing required permission (${requiredPermissions.join(' or ')}).`
+    });
+  };
+}
+
 export function hasPermission(user: AuthUser | undefined, permission: string): boolean {
   if (!user) return false;
   if (user.role === 'admin') return true;
   return !!user.permissions?.includes(permission);
 }
 
-/** Users without view_all_leads are scoped to their own assigned records */
+/** Only administrators can view CRM-wide records across all users; all other users are scoped to their own data */
 export function canViewAllLeads(user: AuthUser | undefined): boolean {
-  return hasPermission(user, 'view_all_leads');
+  return user?.role === 'admin';
 }

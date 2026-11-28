@@ -227,7 +227,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                           </div>
                           <div className="text-right shrink-0">
                             <span className="font-mono font-bold text-slate-900 block text-[11px]">
-                              ₹{Number(ord.order_amount).toLocaleString()}
+                              ${Number(ord.order_amount).toLocaleString()}
                             </span>
                             <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-bold">
                               {ord.order_status}

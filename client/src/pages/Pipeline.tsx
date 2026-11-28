@@ -41,6 +41,9 @@ interface PipelineProps {
 export const Pipeline: React.FC<PipelineProps> = ({ onOpenCustomer }) => {
   const { user, hasPermission } = useAuth();
   const canManageStages = hasPermission('manage_stages');
+  const canMoveStages = hasPermission('move_pipeline_stages');
+  const canEditLeads = hasPermission('edit_leads');
+  const canConvertLeads = hasPermission('convert_leads');
   const [stages, setStages] = useState<FunnelStage[]>([]);
   const [leads, setLeads] = useState<Lead[]>([]);
   const [users, setUsers] = useState<User[]>([]);
@@ -103,7 +106,7 @@ export const Pipeline: React.FC<PipelineProps> = ({ onOpenCustomer }) => {
           agent_id: agentFilter,
           priority: priorityFilter,
           status: 'all',
-          limit: 200
+          limit: 1000
         }),
         api.getUsers()
       ]);
@@ -371,18 +374,20 @@ export const Pipeline: React.FC<PipelineProps> = ({ onOpenCustomer }) => {
             />
           </div>
 
-          <select
-            value={agentFilter}
-            onChange={(e) => setAgentFilter(e.target.value)}
-            className="px-3 py-1.5 bg-emerald-50/40 border border-emerald-100 rounded-xl text-xs font-medium text-slate-700"
-          >
-            <option value="">All Agents</option>
-            {users.map((u) => (
-              <option key={u.id} value={u.id}>
-                {u.name}
-              </option>
-            ))}
-          </select>
+          {user?.role === 'admin' && (
+            <select
+              value={agentFilter}
+              onChange={(e) => setAgentFilter(e.target.value)}
+              className="px-3 py-1.5 bg-emerald-50/40 border border-emerald-100 rounded-xl text-xs font-medium text-slate-700"
+            >
+              <option value="">All Agents</option>
+              {users.map((u) => (
+                <option key={u.id} value={u.id}>
+                  {u.name}
+                </option>
+              ))}
+            </select>
+          )}
 
           <select
             value={priorityFilter}
@@ -432,8 +437,12 @@ export const Pipeline: React.FC<PipelineProps> = ({ onOpenCustomer }) => {
             return (
               <div
                 key={stage.id}
-                onDragOver={handleDragOver}
-                onDrop={(e) => handleDrop(e, stage.id)}
+                onDragOver={(e) => {
+                  if (canMoveStages) handleDragOver(e);
+                }}
+                onDrop={(e) => {
+                  if (canMoveStages) handleDrop(e, stage.id);
+                }}
                 className="w-[85vw] max-w-[320px] sm:w-80 sm:max-w-none flex flex-col bg-white/80 backdrop-blur-sm border border-emerald-900/5 rounded-2xl p-3 shrink-0 shadow-[0_8px_24px_rgba(16,185,129,0.06)] hover:border-emerald-200 transition-colors snap-center sm:snap-align-none"
               >
                 {/* Stage Header */}
@@ -450,62 +459,70 @@ export const Pipeline: React.FC<PipelineProps> = ({ onOpenCustomer }) => {
                     </div>
 
                     <div className="flex items-center gap-1">
-                      {/* Move Left Button */}
-                      <button
-                        onClick={() => handleMoveStage(stage.id, 'left')}
-                        disabled={stageIndex === 0}
-                        title="Move stage left (earlier)"
-                        className="p-1 rounded-lg text-slate-400 hover:text-emerald-600 hover:bg-white disabled:opacity-20 disabled:hover:bg-transparent transition-colors"
-                      >
-                        <ArrowLeft className="w-3 h-3" />
-                      </button>
+                      {canManageStages && (
+                        <>
+                          {/* Move Left Button */}
+                          <button
+                            onClick={() => handleMoveStage(stage.id, 'left')}
+                            disabled={stageIndex === 0}
+                            title="Move stage left (earlier)"
+                            className="p-1 rounded-lg text-slate-400 hover:text-emerald-600 hover:bg-white disabled:opacity-20 disabled:hover:bg-transparent transition-colors"
+                          >
+                            <ArrowLeft className="w-3 h-3" />
+                          </button>
 
-                      {/* Move Right Button */}
-                      <button
-                        onClick={() => handleMoveStage(stage.id, 'right')}
-                        disabled={stageIndex === stages.length - 1}
-                        title="Move stage right (later)"
-                        className="p-1 rounded-lg text-slate-400 hover:text-emerald-600 hover:bg-white disabled:opacity-20 disabled:hover:bg-transparent transition-colors"
-                      >
-                        <ArrowRight className="w-3 h-3" />
-                      </button>
+                          {/* Move Right Button */}
+                          <button
+                            onClick={() => handleMoveStage(stage.id, 'right')}
+                            disabled={stageIndex === stages.length - 1}
+                            title="Move stage right (later)"
+                            className="p-1 rounded-lg text-slate-400 hover:text-emerald-600 hover:bg-white disabled:opacity-20 disabled:hover:bg-transparent transition-colors"
+                          >
+                            <ArrowRight className="w-3 h-3" />
+                          </button>
+                        </>
+                      )}
 
                       <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-white text-slate-700 shadow-xs">
                         {stageLeads.length}
                       </span>
 
-                      {/* Edit Stage Button */}
-                      <button
-                        onClick={() => {
-                          setEditingStage(stage);
-                          setEditStageName(stage.name);
-                          setEditStageColor(stage.color || '#3b82f6');
-                        }}
-                        title="Edit Stage"
-                        className="p-1 rounded-lg text-slate-400 hover:text-emerald-600 hover:bg-white transition-colors"
-                      >
-                        <Edit2 className="w-3 h-3" />
-                      </button>
+                      {canManageStages && (
+                        <>
+                          {/* Edit Stage Button */}
+                          <button
+                            onClick={() => {
+                              setEditingStage(stage);
+                              setEditStageName(stage.name);
+                              setEditStageColor(stage.color || '#3b82f6');
+                            }}
+                            title="Edit Stage"
+                            className="p-1 rounded-lg text-slate-400 hover:text-emerald-600 hover:bg-white transition-colors"
+                          >
+                            <Edit2 className="w-3 h-3" />
+                          </button>
 
-                      {/* Delete Stage Button */}
-                      <button
-                        onClick={() => {
-                          setDeletingStage(stage);
-                          const alt = stages.find((s) => s.id !== stage.id);
-                          setFallbackStageId(alt?.id || '');
-                        }}
-                        title="Delete Stage"
-                        className="p-1 rounded-lg text-slate-400 hover:text-red-600 hover:bg-white transition-colors"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                      </button>
+                          {/* Delete Stage Button */}
+                          <button
+                            onClick={() => {
+                              setDeletingStage(stage);
+                              const alt = stages.find((s) => s.id !== stage.id);
+                              setFallbackStageId(alt?.id || '');
+                            }}
+                            title="Delete Stage"
+                            className="p-1 rounded-lg text-slate-400 hover:text-red-600 hover:bg-white transition-colors"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </>
+                      )}
                     </div>
                   </div>
 
                   <div className="mt-1.5 flex items-center justify-between text-[11px] text-slate-500 font-mono">
                     <span>Total Value:</span>
                     <span className="font-bold text-slate-800">
-                      ₹{totalDealValue.toLocaleString()}
+                      ${totalDealValue.toLocaleString()}
                     </span>
                   </div>
                 </div>
@@ -524,8 +541,10 @@ export const Pipeline: React.FC<PipelineProps> = ({ onOpenCustomer }) => {
                       return (
                         <div
                           key={lead.id}
-                          draggable
-                          onDragStart={(e) => handleDragStart(e, lead.id)}
+                          draggable={canMoveStages}
+                          onDragStart={(e) => {
+                            if (canMoveStages) handleDragStart(e, lead.id);
+                          }}
                           onClick={() => handleOpenLeadDetails(lead)}
                           className={`p-3.5 bg-white rounded-xl border border-slate-200/80 shadow-xs hover:shadow-md hover:border-emerald-300 transition-all cursor-pointer space-y-2 select-none group relative ${
                             draggedLeadId === lead.id ? 'opacity-40 scale-95' : ''
@@ -574,7 +593,7 @@ export const Pipeline: React.FC<PipelineProps> = ({ onOpenCustomer }) => {
                               {lead.phone}
                             </span>
                             <span className="font-bold text-emerald-600 font-mono">
-                              ₹{(lead.estimated_deal_value || 0).toLocaleString()}
+                              ${(lead.estimated_deal_value || 0).toLocaleString()}
                             </span>
                           </div>
 
@@ -966,13 +985,14 @@ export const Pipeline: React.FC<PipelineProps> = ({ onOpenCustomer }) => {
                 <div>
                   <span className="text-slate-400 block text-[11px] font-semibold uppercase">Deal Value</span>
                   <span className="text-emerald-600 font-bold font-mono">
-                    ₹{Number(selectedLead.estimated_deal_value || 0).toLocaleString()}
+                    ${Number(selectedLead.estimated_deal_value || 0).toLocaleString()}
                   </span>
                 </div>
               </div>
 
               {/* Log New Conversation & Schedule Follow-up Box */}
-              <div className="bg-emerald-50/50 p-4 rounded-2xl border border-emerald-100/80 space-y-3">
+              {canEditLeads && (
+                <div className="bg-emerald-50/50 p-4 rounded-2xl border border-emerald-100/80 space-y-3">
                 <h3 className="text-xs font-bold text-emerald-950 uppercase tracking-wider flex items-center gap-1.5">
                   <PhoneCall className="w-3.5 h-3.5 text-emerald-600" />
                   Log Conversation & Next Follow-up
@@ -1056,6 +1076,7 @@ export const Pipeline: React.FC<PipelineProps> = ({ onOpenCustomer }) => {
                   </div>
                 </form>
               </div>
+              )}
 
               {/* Scheduled Follow-ups Queue for this Lead */}
               <div>
@@ -1155,13 +1176,15 @@ export const Pipeline: React.FC<PipelineProps> = ({ onOpenCustomer }) => {
                 Close Drawer
               </button>
               {!selectedLead.is_converted ? (
-                <button
-                  onClick={() => handleConvertLead(selectedLead.id)}
-                  className="flex-1 py-2.5 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white rounded-xl text-xs font-bold shadow-md shadow-emerald-500/20 transition-all flex items-center justify-center gap-1.5"
-                >
-                  <UserCheck className="w-4 h-4" />
-                  Convert to Customer
-                </button>
+                canConvertLeads && (
+                  <button
+                    onClick={() => handleConvertLead(selectedLead.id)}
+                    className="flex-1 py-2.5 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white rounded-xl text-xs font-bold shadow-md shadow-emerald-500/20 transition-all flex items-center justify-center gap-1.5"
+                  >
+                    <UserCheck className="w-4 h-4" />
+                    Convert to Customer
+                  </button>
+                )
               ) : (
                 <button
                   onClick={() => {

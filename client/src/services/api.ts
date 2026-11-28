@@ -19,12 +19,16 @@ function toQuery(params: Record<string, any> = {}): string {
   return new URLSearchParams(cleaned).toString();
 }
 
-async function handleResponse(res: Response) {
+async function handleResponse(res: Response, isAuthRequest = false) {
   if (res.status === 401) {
-    localStorage.removeItem('crmx_token');
-    localStorage.removeItem('crmx_user');
-    window.location.href = '#/login';
-    throw new Error('Session expired. Please log in again.');
+    if (!isAuthRequest) {
+      localStorage.removeItem('crmx_token');
+      localStorage.removeItem('crmx_user');
+      window.dispatchEvent(new Event('crmx:unauthorized'));
+      throw new Error('Session expired. Please log in again.');
+    }
+    const authErr = await res.json().catch(() => ({}));
+    throw new Error(authErr.error || 'Invalid email or password');
   }
   const data = await res.json();
   if (!res.ok) {
@@ -41,7 +45,7 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(creds)
     });
-    return handleResponse(res);
+    return handleResponse(res, true);
   },
   getMe: async () => {
     const res = await fetch(`${API_URL}/auth/me`, { headers: getHeaders() });
@@ -334,6 +338,14 @@ export const api = {
     remarks?: string;
     payment_status?: string;
     invoice_sent?: boolean | number;
+    customer_email?: string;
+    customer_phone?: string;
+    delivery_address?: string;
+    product_details?: string;
+    order_amount?: number;
+    payment_method?: string;
+    deposit_amount?: number;
+    shipping_date?: string;
   }) => {
     const res = await fetch(`${API_URL}/orders/${id}/location`, {
       method: 'POST',
@@ -399,5 +411,131 @@ export const api = {
     }
     const res = await fetch(`${API_URL}/analytics/overview?${params.toString()}`, { headers: getHeaders() });
     return handleResponse(res);
+  },
+
+  // Employee Activity Tracking & Performance Monitoring
+  getEmployeeAnalytics: async (params: Record<string, any> = {}) => {
+    const qs = toQuery(params);
+    const res = await fetch(`${API_URL}/employees/analytics${qs ? `?${qs}` : ''}`, { headers: getHeaders() });
+    return handleResponse(res);
+  },
+  getEmployeeDetail: async (id: string, params: Record<string, any> = {}) => {
+    const qs = toQuery(params);
+    const res = await fetch(`${API_URL}/employees/${id}/activity${qs ? `?${qs}` : ''}`, { headers: getHeaders() });
+    return handleResponse(res);
+  },
+  getActivityTimeline: async (params: Record<string, any> = {}) => {
+    const qs = toQuery(params);
+    const res = await fetch(`${API_URL}/employees/timeline${qs ? `?${qs}` : ''}`, { headers: getHeaders() });
+    return handleResponse(res);
+  },
+  getEmployeeExport: async (params: Record<string, any> = {}) => {
+    const qs = toQuery(params);
+    const res = await fetch(`${API_URL}/employees/export${qs ? `?${qs}` : ''}`, { headers: getHeaders() });
+    return handleResponse(res);
+  },
+  getTasks: async (params: Record<string, any> = {}) => {
+    const qs = toQuery(params);
+    const res = await fetch(`${API_URL}/tasks${qs ? `?${qs}` : ''}`, { headers: getHeaders() });
+    return handleResponse(res);
+  },
+  createTask: async (payload: any) => {
+    const res = await fetch(`${API_URL}/tasks`, {
+      method: 'POST',
+      headers: getHeaders(),
+      body: JSON.stringify(payload)
+    });
+    return handleResponse(res);
+  },
+  updateTask: async (id: string, payload: any) => {
+    const res = await fetch(`${API_URL}/tasks/${id}`, {
+      method: 'PATCH',
+      headers: getHeaders(),
+      body: JSON.stringify(payload)
+    });
+    return handleResponse(res);
+  },
+  deleteTask: async (id: string) => {
+    const res = await fetch(`${API_URL}/tasks/${id}`, {
+      method: 'DELETE',
+      headers: getHeaders()
+    });
+    return handleResponse(res);
+  },
+  sendHeartbeat: async (action?: string) => {
+    const res = await fetch(`${API_URL}/auth/heartbeat`, {
+      method: 'POST',
+      headers: getHeaders(),
+      body: JSON.stringify({ action })
+    });
+    if (!res.ok) return null;
+    return res.json();
+  },
+  subscribeActivityStream: (
+    onEvent: (eventName: string, data: any) => void,
+    onStatusChange?: (connected: boolean) => void
+  ): (() => void) => {
+    const controller = new AbortController();
+    let closed = false;
+
+    const connect = async () => {
+      const token = localStorage.getItem('crmx_token');
+      if (!token || closed) return;
+
+      try {
+        const res = await fetch(`${API_URL}/activity-stream`, {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: controller.signal
+        });
+        if (!res.ok || !res.body) {
+          onStatusChange?.(false);
+          return;
+        }
+        onStatusChange?.(true);
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (!closed) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          const blocks = buffer.split('\n\n');
+          buffer = blocks.pop() || '';
+
+          for (const block of blocks) {
+            if (!block.trim() || block.startsWith(':')) continue;
+            let eventName = 'message';
+            let dataStr = '';
+            for (const line of block.split('\n')) {
+              if (line.startsWith('event:')) eventName = line.slice(6).trim();
+              else if (line.startsWith('data:')) dataStr += line.slice(5).trim();
+            }
+            if (dataStr) {
+              try {
+                onEvent(eventName, JSON.parse(dataStr));
+              } catch {
+                // ignore malformed chunk
+              }
+            }
+          }
+        }
+      } catch {
+        // aborted or disconnected
+      } finally {
+        onStatusChange?.(false);
+        if (!closed) {
+          setTimeout(connect, 4000);
+        }
+      }
+    };
+
+    connect();
+    return () => {
+      closed = true;
+      controller.abort();
+    };
   }
 };

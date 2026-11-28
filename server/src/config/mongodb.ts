@@ -1,6 +1,7 @@
 import dns from 'dns';
 import mongoose from 'mongoose';
-import { db } from './database';
+import bcrypt from 'bcryptjs';
+import { db, seedInitialData, ensureSystemPermissions } from './database';
 
 // Configure public DNS servers to resolve MongoDB SRV records reliably
 try {
@@ -18,6 +19,8 @@ export const ALL_TABLES = [
   'lead_tags',
   'lead_activities',
   'follow_ups',
+  'follow_up_tags',
+  'tasks',
   'orders',
   'order_tracking',
   'audit_logs',
@@ -64,6 +67,8 @@ export async function connectMongoDB(): Promise<boolean> {
   const uri = process.env.MONGODB_URI;
   if (!uri) {
     console.log('ℹ️ MONGODB_URI is not defined in environment variables. Running in local SQLite mode.');
+    seedInitialData();
+    ensureSystemPermissions();
     return false;
   }
 
@@ -98,29 +103,36 @@ export async function connectMongoDB(): Promise<boolean> {
     mongoState.isConnected = false;
     mongoState.error = err.message || String(err);
     console.error('❌ Failed to connect to MongoDB Atlas:', mongoState.error);
+    const sqliteUserCount = (db.prepare('SELECT COUNT(*) as count FROM users').get() as any)?.count || 0;
+    if (sqliteUserCount === 0) {
+      seedInitialData();
+      ensureSystemPermissions();
+    }
     return false;
   }
 }
 
 /**
  * Handle initial sync on server boot:
- * 1. If SQLite is fresh/empty but MongoDB has data, populate SQLite from MongoDB.
- * 2. If SQLite has data, mirror and upsert all records into MongoDB Atlas.
+ * MongoDB Atlas is the primary source of truth whenever MONGODB_URI has data.
+ * Only if MongoDB is completely empty do we seed initial setup data and push it up.
  */
 async function initialBidirectionalSync() {
   if (!mongoState.isConnected) return;
 
   try {
-    // Check if SQLite users table has records
-    const sqliteUserCount = (db.prepare('SELECT COUNT(*) as count FROM users').get() as any)?.count || 0;
-    const mongoUserCol = mongoose.connection.collection('users');
-    const mongoUserCount = await mongoUserCol.countDocuments();
+    const mongoUserCount = await mongoose.connection.collection('users').countDocuments();
+    const mongoLeadCount = await mongoose.connection.collection('leads').countDocuments();
 
-    if (sqliteUserCount === 0 && mongoUserCount > 0) {
-      console.log('📥 Local SQLite is empty. Restoring data from MongoDB Atlas into SQLite...');
-      await syncAllFromMongo();
+    if (mongoUserCount > 0 || mongoLeadCount > 0) {
+      console.log('📥 Hydrating CRM data from MongoDB Atlas into SQLite...');
+      const restored = await syncAllFromMongo();
+      ensureSystemPermissions();
+      console.log('✅ MongoDB Atlas hydrated into SQLite:', restored);
     } else {
-      console.log('📤 Synchronizing CRM data from SQLite into MongoDB Atlas...');
+      console.log('🌱 MongoDB Atlas is empty. Seeding initial baseline data and syncing...');
+      seedInitialData();
+      ensureSystemPermissions();
       await syncAllToMongo();
     }
   } catch (syncErr: any) {
@@ -189,41 +201,67 @@ export async function syncAllFromMongo(): Promise<Record<string, number>> {
     throw new Error('MongoDB is not connected');
   }
 
+  // 1. Fetch all collections from MongoDB before touching SQLite
+  const fetched: Record<string, any[]> = {};
+  for (const table of ALL_TABLES) {
+    fetched[table] = await mongoose.connection.collection(table).find({}).toArray();
+  }
+
+  // Preserve any existing local password hashes for users whose password was stripped in MongoDB
+  const existingUsers = db.prepare('SELECT id, email, password FROM users').all() as Array<{
+    id: string;
+    email: string;
+    password: string;
+  }>;
+  const pwdById = new Map<string, string>();
+  const pwdByEmail = new Map<string, string>();
+  for (const u of existingUsers) {
+    if (u.password) {
+      pwdById.set(u.id, u.password);
+      if (u.email) pwdByEmail.set(u.email, u.password);
+    }
+  }
+  const fallbackPasswordHash = bcrypt.hashSync('crmx@1234', 10);
+
   const results: Record<string, number> = {};
 
-  for (const table of ALL_TABLES) {
-    try {
-      const col = mongoose.connection.collection(table);
-      const docs = await col.find({}).toArray();
+  db.pragma('foreign_keys = OFF');
+  try {
+    const restoreTx = db.transaction(() => {
+      for (const table of ALL_TABLES) {
+        const docs = fetched[table] || [];
+        db.prepare(`DELETE FROM ${table}`).run();
 
-      if (docs.length > 0) {
-        // Inspect table columns in SQLite
-        const colsInfo = db.prepare(`PRAGMA table_info(${table})`).all() as any[];
-        const colNames = colsInfo.map(c => c.name);
+        if (docs.length > 0) {
+          const colsInfo = db.prepare(`PRAGMA table_info(${table})`).all() as any[];
+          const colNames = colsInfo.map((c) => c.name);
+          const placeholders = colNames.map(() => '?').join(', ');
+          const insertStmt = db.prepare(`INSERT OR REPLACE INTO ${table} (${colNames.join(', ')}) VALUES (${placeholders})`);
 
-        const placeholders = colNames.map(() => '?').join(', ');
-        const insertStmt = db.prepare(`INSERT OR REPLACE INTO ${table} (${colNames.join(', ')}) VALUES (${placeholders})`);
-
-        const insertMany = db.transaction((items: any[]) => {
-          for (const item of items) {
-            const values = colNames.map(colName => {
-              const val = item[colName];
+          for (const item of docs) {
+            const values = colNames.map((colName) => {
+              let val = item[colName];
+              if (colName === 'id' && (val === undefined || val === null)) {
+                val = item._id ? String(item._id) : undefined;
+              }
+              if (table === 'users' && colName === 'password' && !val) {
+                val = pwdById.get(item.id) || pwdByEmail.get(item.email) || fallbackPasswordHash;
+              }
               if (val === undefined) return null;
               if (typeof val === 'object' && val !== null) return JSON.stringify(val);
               return val;
             });
             insertStmt.run(...values);
           }
-        });
+        }
 
-        insertMany(docs);
+        results[table] = docs.length;
       }
+    });
 
-      results[table] = docs.length;
-    } catch (err: any) {
-      console.error(`Error restoring ${table} from Mongo:`, err.message);
-      results[table] = 0;
-    }
+    restoreTx();
+  } finally {
+    db.pragma('foreign_keys = ON');
   }
 
   mongoState.lastSyncTime = new Date().toISOString();
@@ -265,6 +303,22 @@ export function deleteRecordFromMongo(tableName: string, id: string): void {
       await col.deleteOne({ _id: id as any });
     } catch (err: any) {
       console.error(`Background Mongo delete error on ${tableName}:`, err.message);
+    }
+  });
+}
+
+/**
+ * Non-blocking bulk filter deletion helper (for join/child tables like lead_tags, role_permissions)
+ */
+export function deleteRecordsFromMongoWhere(tableName: string, filter: Record<string, any>): void {
+  if (!mongoose.connection.readyState || !filter || Object.keys(filter).length === 0) return;
+
+  setImmediate(async () => {
+    try {
+      const col = mongoose.connection.collection(tableName);
+      await col.deleteMany(filter);
+    } catch (err: any) {
+      console.error(`Background Mongo deleteMany error on ${tableName}:`, err.message);
     }
   });
 }
